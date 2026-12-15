@@ -1,0 +1,17 @@
+# Automated dependency update PRs enforce a 14-day release-age cooldown matching
+# SUPPLY-CHAIN-SECURITY.md. Language ecosystems (uv, npm, cargo) are added here as
+# each implementation package lands.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      github-actions:
+        patterns: ['*']
+    commit-message:
+      prefix: ci
+      include: scope

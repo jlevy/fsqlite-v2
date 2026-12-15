@@ -1,0 +1,11 @@
+# AGENTS.md holds a tbd-managed block that `tbd doctor` hashes verbatim.
+AGENTS.md
+.agents/
+.claude/
+.codex/
+.tbd/
+.venv/
+node_modules/
+target/
+dist/
+build/
