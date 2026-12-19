@@ -55,7 +55,7 @@ environments without Python or Node.
 
 ## Universal Cross-Language Rules
 
-Every implementation in Python, TypeScript, and Rust enforces these five rules
+Every implementation in Python, TypeScript, and Rust enforces these six rules
 identically.
 
 ### Unified Handoff Gate (`make check` and `make fix`)
@@ -82,20 +82,25 @@ The root [Makefile](../Makefile) defines the single local and CI quality entry p
   isolated `CARGO_TARGET_DIR`) so concurrent Git worktrees never silently clobber each
   other’s build outputs or execute stale binaries built on another branch.
 
-### macOS Durability Barrier Contract
+### macOS Durability Barrier and Mount Inspection Contract
 
 On macOS (Darwin), plain POSIX `fsync(2)` flushes kernel buffer pages to the drive’s
 volatile write cache without issuing a hardware cache flush.
 A power loss after `fsync(2)` can still lose acknowledged commits.
 
 Every durable file commit and parent-directory barrier on Apple platforms MUST implement
-the exact three-step fallback chain:
+the exact three-step fallback chain and MUST fall through ONLY on unsupported-operation
+errors (`ENOTSUP`, `EINVAL`, `ENOTTY`), NEVER masking `EIO`, `ENOSPC`, `EBADF`, or
+`EACCES`:
 
-1. Call `fcntl(fd, F_FULLFSYNC)` first (flushes the drive write cache on APFS and HFS+).
+1. Call `fcntl(fd, F_FULLFSYNC)` (`51`) first (flushes the drive write cache on APFS and
+   HFS+).
 2. If that fails with `ENOTSUP`, `EINVAL`, or `ENOTTY` (for example on certain external
    or virtual filesystems), fall back to `fcntl(fd, F_BARRIERFSYNC)` (Darwin constant
    `85`, enforcing a write-ordering barrier).
 3. Fall back to POSIX `fsync(fd)` only when neither Darwin `fcntl` command is supported.
+4. Propagate `EIO`, `ENOSPC`, `EBADF`, `EACCES`, or any other non-unsupported error
+   immediately.
 
 Apply this barrier both to the staged file descriptor before publication and to the
 parent directory descriptor (`O_RDONLY | O_DIRECTORY`) immediately after atomic
@@ -104,45 +109,98 @@ parent directory descriptor (`O_RDONLY | O_DIRECTORY`) immediately after atomic
 Per-language implementation rules:
 
 - **Python:** Implement one shared `fsync_durable(fd)` helper calling
-  `fcntl.fcntl(fd, fcntl.F_FULLFSYNC)`, falling back to `fcntl.fcntl(fd, 85)`
-  (`F_BARRIERFSYNC`), and finally `os.fsync(fd)`. Never call bare `os.fsync()` on
-  durable commit paths or directory barriers.
-- **TypeScript (Node.js):** Route every durable barrier through one centralized module
-  (`fsyncFileDurable` and `fsyncDirDurable`) wrapping `fs.fsyncSync(fd)`. Verify libuv’s
-  `F_FULLFSYNC` behavior on the supported Node release lines for both regular files and
-  directory descriptors, and cover platform edge cases in conformance tests rather than
-  scattering raw `fsyncSync` calls.
+  `fcntl.fcntl(fd, fcntl.F_FULLFSYNC)`, falling back strictly on `ENOTSUP`, `EINVAL`, or
+  `ENOTTY` to `fcntl.fcntl(fd, 85)` (`F_BARRIERFSYNC`), and finally `os.fsync(fd)`.
+  Never mask `EIO` and never call bare `os.fsync()` on durable commit paths or directory
+  barriers. Mount inspection calls Darwin `statfs(2)` directly via `ctypes`.
 - **Rust:** Do not rely on `File::sync_all()` alone for uniform `F_BARRIERFSYNC`
-  fallback or directory descriptors across targets.
+  fallback, error discrimination, or directory descriptors across targets.
   Centralize `libc::fcntl(fd, libc::F_FULLFSYNC)` -> `libc::fcntl(fd, 85)` ->
-  `File::sync_all()` / `libc::fsync(fd)` inside one audited `fsync_durable` helper in
-  `fsqlite-core`, isolating `unsafe` strictly inside that small platform module.
+  `libc::fsync(fd)` (falling through strictly on `ENOTSUP`/`EINVAL`/`ENOTTY`, never
+  masking `EIO`) inside one audited `fsync_durable` helper in `fsqlite-core`, isolating
+  `unsafe` strictly inside that small platform module alongside Darwin `statfs(2)`.
+- **TypeScript (Node.js) on macOS (explicit feasibility constraints):** Two Node runtime
+  limits on Darwin must be handled honestly without silently relaxing durability or
+  adding native C/N-API dependencies:
+  1. **Bundled libuv `fs.fsyncSync` `EIO`-masking caveat:** Bundled libuv in Node 22.18
+     and 24.x attempts `F_FULLFSYNC` and `F_BARRIERFSYNC` internally, but falls through
+     to the next call on *any* error rather than only `ENOTSUP`, `EINVAL`, or `ENOTTY`.
+     If `F_FULLFSYNC` fails with `EIO` and a fallback succeeds, JavaScript cannot
+     recover the masked `EIO`. Route all barriers through one centralized module
+     (`fsyncFileDurable` and `fsyncDirDurable`), run the Phase 3 Node/macOS feasibility
+     probe injecting initial `EIO` versus unsupported-operation errors on files and
+     directories, and before freezing Phase 3 either demonstrate an approved
+     zero-native-dependency runtime mechanism satisfying strict error propagation or
+     explicitly narrow Node/macOS authoritative support.
+  2. **Read-only mount inspection on macOS:** Node’s `fs.statfsSync` exposes neither
+     Darwin `MNT_LOCAL` flags nor `f_fstypename`. On macOS, Node mount inspection uses a
+     read-only `/sbin/mount` lookup cached per `st_dev` (still writing nothing to disk
+     and making zero `flock` calls), failing closed on parse uncertainty and tested
+     against APFS, NFS, and FUSE mounts in the Phase 3 feasibility probe.
 
-### Unix `fcntl` Close-Drops-Lock Prevention
+### Unix `fcntl` Close-Drops-Lock Prevention, Thread Ownership, and `fork()` Safety
 
 POSIX mandates that closing *any* file descriptor referring to an open inode within a
-process releases *all* `fcntl` byte-range locks held by that process on that inode,
-across every thread and connection.
-Violating this rule silently strips locks from an active SQLite connection and invites
-database corruption.
+process releases *all* `fcntl` byte-range locks held by that process on that inode.
+Ordinary connections opened through a *single* `libsqlite3` library instance share
+SQLite’s internal `unixInodeInfo` deferred-close tracking; the lock-drop hazard occurs
+when application or library code performs **raw file-descriptor `open()` / `close()`
+cycles** against the live database inode (`data.sqlite`) or loads **separately linked
+SQLite libraries** in the same process, bypassing SQLite’s internal tracking and
+silently stripping locks from an active connection.
 
-All three implementations enforce three concrete safeguards:
+All three implementations enforce five concrete safeguards:
 
-1. **Long-lived connections per store per process:** A `wal` store handle keeps one
-   long-lived connection (or one dedicated writer and one reader connection) open for
-   the lifetime of the handle.
-   Library code never opens and closes transient extra SQLite connections against a live
-   `wal` database file while another connection is active in the same process.
-2. **Deferred-close handle guard for raw FD inspection:** In-process helpers that
-   inspect, stat, or validate an active store never run raw `open()` followed by
-   `close()` on the live database inode (`db.sqlite`). Metadata checks use `stat(2)` /
-   `lstat(2)` (which open no descriptor).
+1. **Long-lived connections per store per process:** A `wal` store handle keeps
+   long-lived connections open for the lifetime of the handle rather than opening and
+   closing transient SQLite connections against a live `wal` database file.
+2. **Deferred-close handle guard for raw FD inspection (`data.sqlite`):** In-process
+   helpers that inspect, stat, or validate an active store never run raw `open()`
+   followed by `close()` on the live database inode (`data.sqlite`). Metadata checks use
+   `stat(2)` / `lstat(2)` (which open no descriptor).
    Any code path that must open a raw descriptor on a store file checks a process-wide
    registry keyed by `(st_dev, st_ino)` and forbids or defers closing raw descriptors on
    live locked inodes while transactions are active.
-3. **Multi-threaded regression coverage:** Every language test suite runs a
-   multi-threaded regression test proving that concurrent status checks and metadata
-   reads never drop an active writer’s POSIX lock.
+3. **Whole-callback thread ownership:** A store connection is owned exclusively by the
+   calling thread for the entire duration of a `read()`, `write()`, or
+   `write_retryable()` callback.
+   Library code rejects concurrent cross-thread access on an active callback connection
+   and blocks handle teardown until active callbacks finish.
+4. **Post-`fork()` handle rejection:** Every store handle records the creating process’s
+   `getpid()`. Before touching SQLite or closing descriptors, operations verify that
+   `getpid()` is unchanged and fail closed immediately on any handle inherited across
+   `fork()`.
+5. **Multi-threaded and post-`fork()` regression coverage:** Every language test suite
+   runs multi-threaded regression tests proving that concurrent status checks and
+   metadata reads never drop an active writer’s POSIX lock, plus a `fork()` test proving
+   inherited handles are rejected cleanly.
+
+### Cross-Language `DirLock` Wire Units and Owner Identity
+
+Because `DirLock` metadata (`locks/<name>.lock/owner-<token>.json`) is written by one
+runtime and inspected by another, every implementation MUST emit and parse identical
+platform wire units:
+
+- **`boot_id`:** Lowercase canonical UUID string from `/proc/sys/kernel/random/boot_id`
+  on Linux or `sysctl kern.bootsessionuuid` on macOS (`null` if unavailable).
+  Never serialize formatted `kern.boottime` text.
+- **`pid_namespace`:** On Linux, the decimal inode string parsed from
+  `readlink("/proc/self/ns/pid")` (for example, `"4026531836"` from `pid:[4026531836]`);
+  `null` where unsupported (such as macOS). Hostnames alone never prove a shared PID
+  namespace.
+- **`pid_start` and `pid_start_unit`:** Integer OS process start value paired with its
+  explicit wire unit (`"linux_jiffies"` from `/proc/<pid>/stat` field 22 after the last
+  `')'` on Linux; `"darwin_epoch_us"` exact integer microseconds from Darwin
+  `KERN_PROC_PID` `p_starttime` on macOS; both `null` if unavailable).
+- **Fail-closed comparison and filesystem-clock expiry:** Same-host dead-PID reclaim
+  requires matching `host`, matching non-null `boot_id`, matching non-null
+  `pid_namespace` on Linux, and matching `pid_start_unit` before evaluating `pid_start`
+  differences; missing or incomparable identity fields are treated as insufficient
+  evidence of death. Cross-host and fallback TTL expiration compares against the
+  filesystem clock (`fs_now`) rather than local host wall clock alone.
+- **Shared golden vectors:** `conformance/` supplies nonzero-subsecond owner-identity
+  golden vectors and tests live foreign-runtime lock contention before testing genuine
+  PID reuse.
 
 ### Deterministic Directory Traversal and Path Safety
 
@@ -182,8 +240,9 @@ The Python implementation follows `simple-modern-uv` and `tbd` Python convention
   `py.typed` marker and a console entry point exposing `fsqlite`.
 - **Zero runtime dependencies:** Import only Python standard library modules (`sqlite3`,
   `fcntl`, `os`, `pathlib`, `json`, `hashlib`, `ctypes` where needed for Darwin
-  `statfs`). Validate `sqlite3.sqlite_version_info` against the SQLite floor declared in
-  [format-spec.md](format-spec.md).
+  `statfs`). Enforce the patched SQLite floor (`>= 3.51.3` by default, failing closed
+  with `UnsupportedSqliteVersionError`) against the actual `libsqlite3` linked into
+  `sqlite3.sqlite_version_info` rather than assuming support from the Python version.
 - **Environment and supply chain:** Manage environments exclusively with `uv`
   (`>= 0.11.26`), governed by root [uv.toml](../uv.toml) (`exclude-newer = "14 days"`,
   `no-build = true`). Commit `packages/python/uv.lock` and pass `--frozen` to every
@@ -208,7 +267,11 @@ The TypeScript implementation targets modern Node runtimes with native SQLite su
 
 - **Runtime floor and module format:** Node `>=22.18.0 <23 || ^24.0.0 || >=26.0.0`, pure
   ESM (`"type": "module"`), and zero runtime dependencies (`node:sqlite`, `node:fs`,
-  `node:path`, `node:crypto`, `node:os`).
+  `node:path`, `node:crypto`, `node:os`). Enforce the patched SQLite floor (`>= 3.51.3`
+  by default) against the actual `libsqlite3` bundled into `node:sqlite`, and complete
+  the macOS feasibility probe for read-only `/sbin/mount` (cached per `st_dev`) and
+  libuv `fs.fsyncSync` error handling before freezing Phase 3 macOS authoritative
+  support.
 - **Package manager and supply chain:** Use `pnpm` with `pnpm-workspace.yaml` enforcing
   `minimumReleaseAge: 20160` (14 days in minutes), `minimumReleaseAgeStrict: true`,
   `strictDepBuilds: true`, `trustPolicy: no-downgrade`, `blockExoticSubdeps: true`, and
@@ -272,68 +335,116 @@ Rust guidelines and the `jlevy/fdu` two-crate layout:
 ## Shared Conformance and Parity Testing (`conformance/`)
 
 Every implementation proves compliance against the same black-box corpus under
-`conformance/`:
+`conformance/`. Parity is defined by **observable contract rules** (strict input
+acceptance, schemas, error codes, exit codes, and explicit normalization of
+nondeterministic fields) rather than fragile byte-for-byte comparisons against a single
+reference runtime.
+
+### Observable Parity and Strict JSON Acceptance Rules
+
+Before any implementation serves as a comparison oracle, `conformance/` locks down four
+cross-language parity contracts with shared raw-byte fixtures and expected JSON plus
+exit-code pairs:
+
+- **Strict JSON acceptance:** All three parsers MUST reject duplicate object keys
+  (including duplicate `format` keys), reject non-integer numeric encodings (decimals
+  such as `1179865420.0` or scientific exponents such as `1.17986542e9`) for integer
+  fields like `app_id` and `version`, reject invalid UTF-8 or trailing bytes, enforce
+  exact byte caps (`<= 64 KiB` descriptors, `<= 16 KiB` manifests/leases/owner files),
+  and apply uniform unknown-field rules defined in [format-spec.md](format-spec.md).
+- **Canonical CLI flags and structured result/error schemas:** Every CLI subcommand
+  (`info`, `validate`, `stats`, `compact`, `seal`, `gc`, `doctor`, `fsinspect`) shares
+  identical flag spellings, `--json` result schemas (including `depth` on
+  `info`/`validate`, `effective_path`/`sharing_scope` on `info`/`fsinspect`, and
+  `has_external_blobs` on `seal`), structured `--json` error envelopes, and process exit
+  codes (`0`, `1`, `2`, `3`, `4`).
+- **Deterministic normalization of nondeterministic fields:** Golden comparisons apply
+  an explicit normalizer replacing generated UUIDs (`store_id`, `attempt_id`, `token`,
+  `epoch`), RFC 3339 timestamps, live PIDs, hostnames, absolute paths, and OS-specific
+  `strerror` text with typed placeholders before asserting structural equality.
+- **Language-neutral raw-byte oracle fixtures:** Raw-byte store directories paired with
+  expected JSON and exit-code artifacts live in `conformance/` so Python, TypeScript,
+  and Rust validate against the specification directly rather than drifting with one
+  runtime’s quirks.
 
 ### Black-Box Fixture Vectors
 
-Declarative JSON test cases and pre-built store fixtures exercise every `f2.0` contract
-independently of language internals:
+Declarative JSON test cases, raw-byte fixtures, and pre-built store trees exercise every
+`f2.0` contract independently of language internals:
 
 - All six store recognition states (`not-a-store`, `invalid`, `unsupported`, `corrupt`,
-  `in-flight`, `healthy`)
-- `fsqlite.json` schema validation, unknown-field handling, and forward-compatibility
+  `in-flight`, `healthy`) across structural `recognize()` and deep `validate(deep=True)`
+- `fsqlite.json` strict JSON parsing, duplicate-key rejection, integer-encoding
+  rejection, `blobs_mode` persistence, unknown-field handling, and forward-compatibility
   refusal
-- `PRAGMA application_id` verification and `PRAGMA user_version` / `NewerSchemaError`
-  enforcement
-- `snapshot` commit manifest resolution, reader lease scanning, and grace-period GC
-  eligibility
-- `blobs` verification for `ProjectionManifest`, `CacheBlobs`, and `CasBlobs` (including
-  ABA-safe GC checks)
-- `DirLock` owner parsing, TTL expiry, and same-host dead-PID (`ESRCH`) reclamation
+- `PRAGMA application_id`, `fsqlite_meta(store_id)` binding, SQLite `>= 3.51.3`
+  admission, and per-transaction `user_version <= handle.schema_version` /
+  `NewerSchemaError` enforcement
+- `snapshot` irrevocable `link(2)` CAS publication (`attempt_id` reconciliation,
+  `CommitOutcomeUnknownError`), gap-free commit receipts, `read()` vs.
+  `read_latest()`, empty-listing probes, pin-then-revalidate leases, and `fs_now`
+  retirement-time GC
+- `blobs` verification for separated `blobs/cas/` and `blobs/cache/`,
+  `ProjectionManifest` pre/post `stat` stability retries, `CasBlobs` dual-path
+  durability and cross-language `fsqlite_blob_refs` GC (live hash, orphan, and malformed
+  registry causing zero deletions), and database-only `seal()` `has_external_blobs`
+  reporting
+- Advisory `DirLock` atomic rename/release, canonical wire units (`boot_id`,
+  `pid_namespace`, `pid_start` + `pid_start_unit`), nonzero-subsecond golden vectors,
+  live foreign-runtime contention, and `fs_now` TTL expiry
 
 ### Portable CLI Exit-Code Goldens
 
-Golden tests verify human-readable output structure, JSON output schemas, and exact
-process exit codes for every CLI subcommand (`info`, `validate`, `stats`, `compact`,
-`seal`, `gc`, `doctor`, `fsinspect`) across Python, TypeScript, and Rust.
-
-Goldens assert normalized fields and portable patterns; they never embed
-machine-specific absolute paths, wall-clock timestamps, live PIDs, random UUIDs, or
-OS-dependent `strerror` phrasing.
+Golden tests verify human-readable output structure, `--json` result and error schemas,
+canonical CLI flags, and exact process exit codes for every CLI subcommand (`info`,
+`validate`, `stats`, `compact`, `seal`, `gc`, `doctor`, `fsinspect`) across Python,
+TypeScript, and Rust using the shared normalization contract above.
 
 ### Cross-Language Interoperability Matrix
 
 Automated matrix tests verify full pairwise interoperability (`Python <-> TypeScript`,
 `Python <-> Rust`, `TypeScript <-> Rust`) against shared store directories:
 
-1. Create and populate a `wal` store (with FTS5, triggers, and `blobs`) in Runtime A;
-   open, query, validate, compact, and seal it in Runtime B.
+1. Create and populate a `wal` store (with FTS5, triggers, and `CasBlobs` registered in
+   `fsqlite_blob_refs`) in Runtime A; after Runtime A exits, open, query, validate
+   (`--deep`), compact, garbage-collect (`--quiescent` with one live hash, one orphan,
+   and a malformed-registry zero-deletion negative check), and seal it in Runtime B.
 2. Publish multiple `snapshot` generations (and `inbox/` batches) from Runtime A and
-   Runtime B concurrently; validate commit history, reader leases, and GC results from
-   Runtime C.
-3. Verify identical exit codes and structured JSON output from `fsqlite info`,
-   `fsqlite validate`, and `fsqlite stats` across all three CLIs on the same directory.
+   Runtime B concurrently; validate gap-free commit receipts, pin-then-revalidate reader
+   leases, and retirement-time GC results from Runtime C.
+3. Contend on advisory `DirLock` between a live Runtime A holder and Runtime B contender
+   before exercising genuine dead-PID reclamation.
+4. Verify identical exit codes and normalized structured JSON output from
+   `fsqlite info`, `fsqlite validate`, and `fsqlite stats` across all three CLIs on the
+   same directory.
 
 ### Negative Probes and Crash-Point Injection
 
 Parity tests explicitly exercise failure paths rather than happy paths alone:
 
-- **Malformed and partial state:** Corrupt `fsqlite.json`, truncated snapshot SQLite
-  files, orphaned staging files, dangling `inbox/` envelopes, stale `DirLock`
-  directories (distinguishing provably dead same-host PIDs from live PIDs and
-  foreign-host PIDs).
-- **Permission failures (`EACCES`):** Mode-000 directories and read-only store
-  directories (verifying `read_only_guest()` succeeds without writing sidecars while
-  mutating commands fail closed), guarded by `make permission-bits`.
+- **Malformed and partial state:** Corrupt `fsqlite.json` (including duplicate keys and
+  float-encoded `app_id`), truncated snapshot SQLite files, incomplete
+  `locks/init.lock/` initialization crashes, orphaned staging files, dangling `inbox/`
+  envelopes, and stale advisory `DirLock` directories (distinguishing provably dead
+  same-host PIDs from live PIDs, foreign PID namespaces, and foreign-host PIDs).
+- **Permission failures (`EACCES`) and guest reads:** Mode-000 directories and read-only
+  store directories verifying `EACCES` propagation (`exit 1`) and confirming
+  `read_only_guest()` either uses SQLite-coordinated reads or fails closed with
+  `GuestReadRequiresExportError` without mutating the store, guarded by
+  `make permission-bits`.
 - **Commit-boundary fault injection and `SIGKILL` stress:** Inject failures before,
-  during, and after `rename(2)` / `link(2)` publication, and run multi-process
-  `os._exit()` / `SIGKILL` loops asserting zero wedged locks, zero torn reads, and clean
-  recovery on the next open.
-- **Explicit network-mount test separation:** Local CI runs single-host POSIX and
-  simulated-mount detection tests.
-  Real cross-host NFS behavior is validated in a dedicated opt-in cross-host harness
+  during, and after `rename(2)` / `link(2)` publication (including lost `link` replies,
+  unreadable destinations, and post-link sync failures raising
+  `CommitOutcomeUnknownError`), test single-invocation `write()` vs.
+  `write_retryable()` post-callback conflicts, inject initial `EIO` vs.
+  `ENOTSUP` on durability barriers, and run multi-process `os._exit()` / `SIGKILL` loops
+  asserting zero wedged locks, zero torn reads, and clean recovery on the next open.
+- **Explicit network-mount test separation:** Local CI runs single-host POSIX,
+  hidden-child Linux mount-topology, and simulated-mount detection tests.
+  Real cross-host NFSv4.1 behavior is validated in a dedicated opt-in two-host harness
   documented alongside `conformance/` so local results are never misreported as
-  cross-host proof.
+  cross-host proof, and passing NFSv4.1 tests qualify only that tested coherence profile
+  rather than SMB, 9p, or FUSE.
 
 ## Supply-Chain and Release Discipline
 

@@ -36,8 +36,10 @@ make check-tbd      # check tbd repository health
 - Keep Python (`packages/python`) and TypeScript (`packages/typescript`) runtime
   dependency-free.
 - Never introduce `flock` or SQLite Session extension requirements.
-- Make destructive maintenance (`compact`, `gc`, `repair`, cache replacement) fail
-  closed and cover failure paths with automated tests.
+- Make destructive maintenance (`compact`, `gc`, cache replacement) fail closed
+  (requiring explicit quiescence where the format contract demands it) and cover failure
+  paths with automated tests.
+  Automated store repair is out of scope for `f2.0`.
 - Update [docs/format-spec.md](docs/format-spec.md) and `conformance/` in the same pull
   request whenever an on-disk invariant changes.
 - Follow [SUPPLY-CHAIN-SECURITY.md](SUPPLY-CHAIN-SECURITY.md) before adding or upgrading

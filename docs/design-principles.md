@@ -35,11 +35,12 @@ eight failure modes:
    CLI export) holds a `SHARED` lock that stalls every writer, and a pending writer then
    blocks new readers.
 3. **The Unix `fcntl` close-drops-lock hazard:** POSIX requires `close(fd)` to release
-   every `fcntl` byte-range lock held by the calling process on that inode, even locks
-   acquired by a different thread or SQLite connection.
-   Opening and closing the active database file in-process to hash bytes, inspect
-   headers, or run a temporary connection silently drops another thread’s SQLite lock
-   and risks corruption.
+   every `fcntl` byte-range lock held by the calling process on that inode.
+   While ordinary connections opened through one `libsqlite3` library coordinate closes
+   through SQLite’s internal inode tracking, opening and closing a raw file descriptor
+   on `data.sqlite` (to hash bytes or inspect headers) or opening a separately linked
+   SQLite library in the same process bypasses that tracking, silently drops another
+   thread’s SQLite lock, and risks corruption.
 4. **Unreliable `flock` and WAL `-shm` on network mounts:** SQLite WAL mode relies on
    memory-mapped shared memory (`-shm`) and POSIX locks that require coherent
    single-host page caches.
@@ -54,10 +55,11 @@ eight failure modes:
 6. **Silent corruption on network filesystems:** Opening a live WAL database across NFS
    or 9p can succeed without raising an immediate error while two processes diverge on
    `-shm` WAL-index state, silently corrupting pages or dropping committed writes.
-7. **Guest read-only opens creating sidecar files or failing:** Opening a WAL database
-   with standard read-only flags still attempts to create or lock `-shm` and `-wal`
-   files, failing on read-only directories (`EACCES`, `EROFS`) or mutating directory
-   contents when an inspection tool should leave the store untouched.
+7. **Guest read-only opens creating sidecar files or returning torn state:** Opening a
+   live WAL database with standard read-only flags still attempts to coordinate `-shm`
+   and `-wal` state, failing on read-only directories (`EACCES`, `EROFS`), while opening
+   a live mutable database with `immutable=1` or copying raw main and `-wal` files
+   across a checkpoint can silently return inconsistent rows that never committed.
 8. **Mixed blob and metadata anti-patterns:** Storing multi-kilobyte or megabyte
    payloads inside SQLite creates overflow-page chains, inflates WAL frames and backups,
    and evicts index pages from cache.
@@ -66,14 +68,16 @@ eight failure modes:
    syscalls.
 
 `fsqlite` addresses all eight failure modes behind one language-neutral directory
-contract (`f2.0`), implemented with identical semantics in Python, TypeScript, and Rust.
+contract (`f2.0`), targeting identical semantics across Python, TypeScript, and Rust
+subject to conformance verification and platform feasibility gates.
 
 ## Goals and Explicit Non-Goals
 
 ### Goals
 
-- **Fast multi-process local concurrency:** Sub-millisecond reads and ~1 to 5 ms
-  multi-process writes on local POSIX disks without a database server or `flock`.
+- **Fast multi-process local concurrency:** Design targets (until measured) of
+  sub-millisecond reads and ~1 to 5 ms multi-process writes on verified local persistent
+  POSIX disks without a database server or `flock`.
 - **Network-mount safety without data loss:** Lock-free atomic snapshot publication
   (`snapshot` engine) for NFS, 9p, SMB, and versioned exports, plus automatic local-disk
   relocation for disposable caches on network-backed `$HOME`.
@@ -130,32 +134,46 @@ Instead, `fsqlite` uses three lock-clean mechanisms:
   path sits on a local POSIX filesystem.
 - `snapshot` commits through POSIX no-replace `link(2)` compare-and-swap with zero file
   locks.
-- Coarse directory maintenance uses `DirLock` (`mkdir` plus `owner.json` metadata).
+- Coarse directory maintenance uses advisory `DirLock` (atomically renamed non-empty
+  staging directory containing a token-named `owner-<token>.json`).
 
 ### P2: Right Physical Engine for the Filesystem
 
 One logical `f2.0` directory contract supports two physical engines matched to
 filesystem physics:
 
-- **`wal` (default on verified local POSIX disk):** Direct SQLite WAL (`>= 3.51.3`) with
-  `BEGIN IMMEDIATE`, `busy_timeout`, jittered retry on transient contention, long-lived
-  per-process connection guards, and bounded checkpoints.
-  Local disk never pays the write amplification of full-database copy-on-write per
-  transaction.
-- **`snapshot` (for NFS, 9p, SMB, FUSE, or immutable versioned artifacts):** Lock-free
-  compare-and-swap publication of immutable SQLite snapshot files via no-replace
-  `link(2)` on numbered commit manifests (`commits/<N>.json` pointing to
-  `snapshots/<N>-<uuid>.sqlite`), time-bounded reader leases, grace-period GC, reflink
-  copy where supported, and an optional append-only `inbox/` for coalescing bursty
-  writes.
+- **`wal` (default on verified local POSIX disk):** Direct SQLite WAL requiring patched
+  SQLite `>= 3.51.3` by default (failing closed with `UnsupportedSqliteVersionError` on
+  unpatched builds), `BEGIN IMMEDIATE`, single-invocation `write()` with opt-in
+  `write_retryable()`, `busy_timeout`, per-process connection guards (with
+  whole-callback thread ownership and post-`fork()` rejection), and soft WAL checkpoint
+  targets. Local disk never pays the write amplification of full-database copy-on-write
+  per transaction.
+- **`snapshot` (for qualified shared mounts or immutable versioned artifacts):** Local
+  private SQLite staging (`journal_mode=DELETE`, closed before transfer so SQLite never
+  takes locks on the shared mount), irrevocable lock-free compare-and-swap publication
+  via no-replace `link(2)` on gap-free commit manifests (`commits/<N>.json` carrying
+  `attempt_id` and `parent_snapshot`, pointing to `snapshots/<N>-<uuid>.sqlite`),
+  distinct `read()` and `read_latest()` semantics, pin-then-revalidate reader leases,
+  retirement-time GC, reflink copy on local reflink filesystems, and an optional
+  append-only `inbox/` for coalescing bursty writes.
 
-Fast, read-only OS mount detection (`mountinfo` on Linux using `>=` mount-prefix
-matching, `statfs` `MNT_LOCAL` on macOS) refuses to open a live `wal` store on a
-non-local mount. When a caller opens a disposable `durability="cache"` store whose
-configured directory sits on a network mount (such as NFS `$HOME` in a cloud-agent
-sandbox), `fsqlite` automatically relocates the live `wal` database onto a verified
-local temporary or runtime directory and falls back cleanly if no local filesystem is
-available.
+Read-only OS mount detection separates **`local_locks`** (POSIX locks and WAL `-shm`
+coherence) from **`persistent`** (survives reboot).
+On Linux, mount resolution uses kernel mount ID (`statx`) or visible parent-ID mount
+topology from `/proc/self/mountinfo` rather than a flat longest textual prefix (which
+can match a hidden child mount shadowed by a parent over-mount).
+Volatile local filesystems (`tmpfs`, `ramfs`) satisfy `local_locks=True` and
+`persistent=False`: they are admitted for `durability="cache"` only and fail closed for
+`durability="authoritative"`. On macOS, native bindings verify `statfs` `MNT_LOCAL` and
+the filesystem-type denylist (while Node on macOS uses a read-only `/sbin/mount` lookup
+cached per `st_dev`, verified before freezing Phase 3). When a caller opens a disposable
+`durability="cache"` store on a non-local mount (such as NFS `$HOME`), `fsqlite`
+auto-relocates the live `wal` database onto a verified `0700` local directory
+(`FSQLITE_LOCAL_CACHE_ROOT`, `$XDG_RUNTIME_DIR`, or `$TMPDIR`/`/tmp` keyed by
+`sha256(utf8(realpath))[:32]`), surfaces `effective_path` and `sharing_scope`, and fails
+closed if no local filesystem exists unless the caller explicitly opts into
+`allow_memory_fallback=True`.
 
 ### P3: 100% SQLite Feature Parity
 
@@ -175,36 +193,57 @@ No normal read or write operation may hold a non-expirable lockfile that leaves 
 store wedged after an abrupt crash (`os._exit()`, `SIGKILL`, OOM kill, or dropped
 terminal session).
 
-- **`wal`:** SQLite recovers uncommitted WAL frames automatically on the next connection
-  open without operator intervention.
-- **`snapshot`:** A writer stages and fsyncs the candidate snapshot file before
-  attempting one lock-free `link(2)` of `commits/<N>.json`. If the writer dies at any
-  point, readers continue reading the prior committed manifest and GC sweeps the
-  unreferenced staging file after the grace window.
-  Readers record lightweight lease files and never hold blocking locks.
-- **`DirLock`:** Directory-level maintenance operations (`VACUUM`, mirror refreshes,
-  staging, GC) acquire a `mkdir` lock containing `owner.json` (PID, host identifier,
-  process start fingerprint, timestamp, and TTL). If a contender observes a same-host
-  PID for which `kill(pid, 0)` returns `ESRCH`, the owner is provably dead and the
-  contender reclaims the lock immediately via atomic rename-then-remove rather than an
-  unsafe in-place recursive delete.
+- **`wal`:** SQLite (`>= 3.51.3`) recovers uncommitted WAL frames automatically on the
+  next connection open without operator intervention.
+- **`snapshot`:** A writer mutates a local private copy, closes SQLite, transfers and
+  syncs the immutable snapshot file on the destination mount, and performs one
+  **irrevocable** lock-free `link(2)` of `commits/<N+1>.json` carrying `attempt_id` and
+  `parent_snapshot`. Publication visibility (`link`), durability (`sync_dir`), and
+  caller acknowledgement are distinct events: a writer never deletes or replays a
+  winning commit merely because head advanced (`H > N+1`), reconciles `EEXIST` against
+  `attempt_id` before any cleanup, and preserves files while raising
+  `CommitOutcomeUnknownError` on indeterminate or post-link sync failures.
+  Crashed pre-link writers leave invisible staging files, and readers use
+  pin-then-revalidate leases without blocking locks.
+- **Advisory `DirLock` and explicit quiescence:** Directory-level maintenance operations
+  (`compact`, mirror refreshes, rebuilds, GC) use `DirLock` as an **advisory
+  coordination lock**. A holder writes a token-named `owner-<token>.json` (carrying
+  canonical wire identity: `boot_id`, Linux `pid_namespace`, `pid`, `pid_start` plus
+  `pid_start_unit`, and filesystem-clock expiry `fs_now`) inside `locks/.tmp-<token>/`,
+  atomically renames that non-empty directory to `locks/<name>.lock`, and releases via
+  atomic `unlink(owner-<token>.json)` followed by `rmdir`. Same-host dead-PID reclaim
+  checks `boot_id`, `pid_namespace`, `kill(pid, 0) == ESRCH`, and `pid_start` (failing
+  closed whenever identity fields are missing or incomparable).
+  Because an advisory lock cannot fence a suspended or expired holder from resuming
+  unless the protected resource enforces atomic generation checks, **destructive
+  maintenance and authoritative GC require explicit quiescence (`quiescent=True`) by
+  default**.
 
 ### P5: Fail-Closed Store Recognition and Forward Compatibility
 
 Opening or inspecting a directory classifies it into exactly one of six mutually
 exclusive states defined in [format-spec.md](format-spec.md): `not-a-store`, `invalid`,
-`unsupported`, `corrupt`, `in-flight`, or `healthy`.
+`unsupported`, `corrupt`, `in-flight`, or `healthy`. Inexpensive structural
+`recognize()` is separated from deep integrity verification `validate(deep=True)`, and
+every inspection reports its verification `depth` so unchecked bytes are never described
+as verified.
 
-- Destructive maintenance (`compact`, `gc`, `repair`, cache replacement) refuses to
-  operate on `not-a-store`, `invalid`, `unsupported`, or ambiguous directories and fails
-  closed.
+- Destructive maintenance (`compact`, `gc`, cache replacement) refuses to operate on
+  `not-a-store`, `invalid`, `unsupported`, or ambiguous directories and fails closed.
+  Automated store repair is out of scope for `f2.0`.
+- Store initialization acquires durable create-only `locks/init.lock/` carrying
+  `store_id` and options before touching shared payload names, binds `data.sqlite` via
+  `fsqlite_meta(store_id)`, creates `data.sqlite` via create-only `link()`, and
+  publishes `fsqlite.json` last.
 - Normal `open()` never silently upgrades the `f2.0` store format or alters the caller’s
   application schema.
 - `PRAGMA application_id` belongs exclusively to `fsqlite` for format recognition;
   `PRAGMA user_version` belongs exclusively to the caller.
-- If a database’s `user_version` is greater than the caller’s declared supported
-  version, `open()` raises `NewerSchemaError` instead of silently misreading or
-  overwriting newer schema structures.
+- Callers declare an expected schema ceiling (`handle.schema_version`) retained on the
+  store handle and verified against `PRAGMA user_version` inside every read and write
+  transaction before invoking the caller callback (including on `snapshot` retries,
+  where manifest `schema_version` must agree with SQLite `user_version`). Any excess
+  raises `NewerSchemaError` before callback entry.
 
 ### P6: Zero Runtime Dependencies in Python and TypeScript
 
@@ -226,49 +265,66 @@ Data placement follows a strict three-tier boundary:
 
 | Tier | Workload Size and Shape | Storage Choice | Reason |
 | --- | --- | --- | --- |
-| Tier 1 | `<= 512 KiB to 1 MiB` total and `<= ~1,000` rows | Single atomic JSON file (not `fsqlite`) | Minimal overhead; readable and diffable without a database |
-| Tier 2 | `> 1,000` rows, indexed queries, or tiny `< 2 to 4 KiB` records | Compact SQLite (`wal` or `snapshot`) | Avoids ~40x block waste of 100-byte files on 4 KiB blocks and replaces thousands of `stat` calls with B-tree lookups |
-| Tier 3 | Large payloads `>= 4 to 16 KiB` (documents, diffs, transcripts, images, HTTP bodies) | Plain or content-addressed disk files (`blobs`) | Prevents SQLite overflow-page bloat, keeps WAL frames and backups small, and preserves B-tree cache density |
+| Tier 0 | `<= 512 KiB to 1 MiB` total and `<= ~1,000` rows | Single atomic JSON file (not `fsqlite`) | Minimal overhead; readable and diffable without a database |
+| Tier 1 | `> 1,000` rows, indexed queries, or tiny `< 2 to 4 KiB` records | Compact SQLite (`wal` or `snapshot`) | Avoids ~40x block waste of 100-byte files on 4 KiB blocks and replaces thousands of `stat` calls with B-tree lookups |
+| Tier 2 | Large payloads `>= 4 to 16 KiB` (documents, diffs, transcripts, images, HTTP bodies) | Plain or content-addressed disk files (`blobs`) | Prevents SQLite overflow-page bloat, keeps WAL frames and backups small, and preserves B-tree cache density |
 
-Whenever a store combines SQLite with disk blobs, it must pick exactly one of three
-explicit authority models rather than an ambiguous dual-master layout:
+Whenever a store combines SQLite with disk blobs, it persists `blobs_mode` in
+`fsqlite.json`, keeps authoritative CAS blobs (`blobs/cas/<h[0:2]>/<sha256>`) separate
+from disposable cache blobs (`blobs/cache/<shard>/<key>`), and picks exactly one of
+three explicit authority models rather than an ambiguous dual-master layout:
 
 1. **Model 1 (`ProjectionManifest`: Canonical Files -> Projection):** Plain files on
    disk are the source of truth.
    SQLite stores a rebuildable query index synchronized against file paths, sizes,
-   timestamps, or content hashes.
+   timestamps, and content hashes, using pre-read and post-read `stat` stability checks
+   with retry so stored digests match the exact bytes indexed.
    Deleting and rebuilding the SQLite index loses zero canonical data.
 2. **Model 2 (`CacheBlobs`: Upstream API -> Dual Disposable Cache):** A remote API or
    upstream service is the source of truth.
-   Both SQLite metadata and disk blob files are a disposable local cache that can be
-   invalidated, relocated off NFS, or wiped cleanly without data loss.
+   Both SQLite metadata and `blobs/cache/` disk files are a disposable local cache that
+   can be invalidated, relocated off NFS, or wiped cleanly without data loss.
 3. **Model 3 (`CasBlobs`: SQLite Pointer Authority -> Write-Ahead CAS Blobs):** SQLite
-   is the authoritative state holding content-addressed digests (`sha256`). Writers
-   publish the immutable blob file (`write -> durable fsync -> atomic link or rename`)
-   strictly before committing the SQLite row that references it.
-   Garbage collection deletes unreferenced blobs only after a safety grace window and
-   with ABA-safe re-verification against live SQLite references, preventing deletion of
-   a blob written by a concurrent transaction between blob publication and SQLite
-   commit.
+   is the authoritative state holding content-addressed digests (`sha256`) and a
+   versioned, transactionally migrated `fsqlite_blob_refs` registry table so any
+   independent process or CLI discovers live references across protected versions
+   (aborting GC with zero deletions if metadata is missing or malformed).
+   Writers establish full durability (`sync_file`, `sync_dir(shard)`, and
+   `sync_dir(blobs/cas)`) on BOTH new `link()` publication AND `EEXIST` deduplication
+   hits, retaining `.tmp-<uuid>` until after the SQLite pointer commits.
+   Authoritative `CasBlobs` GC requires explicit quiescence (`quiescent=True`) by
+   default (with an optional `wal`-only `BEGIN IMMEDIATE`-serialized mode deferring
+   final `.trash/` unlink until readers close).
+   `seal()` exports the SQLite database only and surfaces `has_external_blobs` whenever
+   external blobs exist.
 
 ### P8: Bounded Storage and Predictable Performance
 
 Disk usage and query latency must stay predictable across long-lived processes and large
 imports:
 
-- **Bounded WAL growth:** Configure `journal_size_limit` and `wal_autocheckpoint`
-  defaults so `-wal` files do not expand without bound, and provide explicit `compact()`
-  for controlled `PRAGMA wal_checkpoint(TRUNCATE)` and optional `VACUUM`.
+- **Soft WAL growth targets and honest compaction:** `journal_size_limit` and
+  `wal_autocheckpoint` are configured as **soft targets** rather than hard bounds,
+  because a pinned reader can temporarily retain WAL frames past target.
+  `compact(vacuum=False)` runs `PRAGMA wal_checkpoint(TRUNCATE)`, inspects the returned
+  `(busy, log, checkpointed)` triple explicitly (surfacing busy or partial checkpoints
+  rather than ignoring them), and runs `PRAGMA optimize`.
 - **Automatic planner hygiene:** Run `PRAGMA optimize` on clean close and periodic
   maintenance so SQLite refreshes table statistics automatically.
-- **Post-backfill compaction:** Bulk backfills fetched in reverse chronological order
-  (`DESC`) leave roughly 50% empty space inside B-tree leaf pages due to split
-  heuristics. `fsqlite` exposes one-shot post-backfill compaction
-  (`compact(vacuum=True)`) to reclaim that fragmentation deterministically.
-- **Cross-process warm RAM caches:** Stores expose a monotonic `(epoch, revision)` hook
-  combining `PRAGMA data_version` with store-level epoch and generation tracking.
-  Multi-process servers can cache hot read models in RAM with microsecond hit latency
-  and invalidate them accurately whenever another process commits or compacts.
+- **Crash-safe post-backfill compaction:** Bulk backfills fetched in reverse
+  chronological order (`DESC`) leave roughly 50% empty space inside B-tree leaf pages
+  due to split heuristics.
+  `compact(vacuum=True)` rotates `fsqlite_revision.epoch` in a committed transaction
+  **before** running `VACUUM` (so implicit rowid renumbering or mid-compaction crashes
+  never leave warm caches stale), runs `VACUUM`, and executes a **second
+  `PRAGMA wal_checkpoint(TRUNCATE)`** afterward to reclaim WAL frames written by
+  `VACUUM`.
+- **Cross-process warm RAM caches:** Stores expose a monotonic `(epoch, revision)` token
+  (`fsqlite_revision`). `cached_projection` reads projected rows and `(epoch, revision)`
+  inside **one single read transaction** over **stable explicit primary keys** (never
+  implicit renumberable `rowid`s), defining connection-local `data_version` comparisons
+  and `bump_revision=False` opt-outs explicitly so multi-process caches invalidate
+  accurately across commits and compactions.
 
 ### P9: The CLI Invents Nothing; Every Implementation Gives the Same Answer
 
@@ -289,36 +345,48 @@ same pull request.
 
 `fsqlite` documents real hardware and filesystem cost curves instead of masking them:
 
-- **`snapshot` write scaling:** Every `snapshot` commit produces a new immutable SQLite
-  snapshot file, so commit I/O scales as $O(H)$ with database size $H$. Copy-on-write
-  reflinks (`FICLONE` / `clonefile`) reduce copy cost on supporting filesystems, and the
-  optional `inbox/` coalesces bursty multi-writer updates into batched snapshot
-  publications. `snapshot` intentionally trades higher write amplification for lock-free
-  network-mount safety and lock-free reads.
-- **Cross-host network verification:** Single-host loopback mounts do not reproduce real
-  NFS attribute caching, close-to-open consistency delays, or multi-client `link(2)`
-  races. Network-mount guarantees are validated on real cross-host NFS setups rather than
-  inferred from local-disk tests.
-- **Explicit trust boundaries:** `f2.0` assumes cooperative processes obeying the
-  protocol under standard OS permissions.
-  Validation (`validate`, `doctor`) detects crash remnants, accidental misuse, and
-  bit-level corruption; it is not a cryptographic tamper-proofing layer against a
-  hostile local writer.
+- **`snapshot` write scaling and local staging:** Every `snapshot` commit mutates a
+  verified local private SQLite copy, closes it, transfers it, and publishes a new
+  immutable SQLite snapshot file, so commit I/O scales as $O(H)$ with database size $H$.
+  Copy-on-write reflinks (`FICLONE` / `clonefile`) reduce copy cost on local supporting
+  filesystems, and the optional `inbox/` coalesces bursty multi-writer updates into
+  batched snapshot publications.
+  `snapshot` intentionally trades higher write amplification for lock-free shared-mount
+  safety and lock-free reads.
+- **Cross-host network verification and scoped qualification:** Single-host loopback
+  mounts do not reproduce real NFS attribute caching, close-to-open consistency delays,
+  negative lookup caching, or multi-client `link(2)` races.
+  `snapshot` distinguishes `read()` (possibly stale cached head) from `read_latest()`
+  (freshness-probed head), and two-host NFSv4.1 validation qualifies only that tested
+  coherence profile rather than automatically qualifying SMB, 9p, or FUSE mounts.
+- **Locality versus persistence (`local_locks` vs.
+  `persistent`):** Filesystems such as `tmpfs` and `ramfs` provide coherent local
+  locking and satisfy every `fsync`, yet lose all data on reboot.
+  Authoritative stores require both `local_locks` and `persistent`; volatile local
+  mounts serve `durability="cache"` stores only.
+- **Explicit write-replay and trust boundaries:** Default `write(fn)` is
+  single-invocation so callbacks with external side effects or consumed iterators are
+  never silently re-run; callers opt into `write_retryable(fn)` only for replay-safe
+  callbacks. `f2.0` assumes cooperative processes obeying the protocol under standard OS
+  permissions: `validate(deep=True)` and `doctor` detect crash remnants, accidental
+  misuse, and bit-level corruption rather than providing cryptographic tamper-proofing
+  against a hostile local writer.
 
 ## Workload Selection Guide
 
 Use the table below to pick the right engine, durability mode, or non-`fsqlite`
 alternative before creating a store.
+Latency figures are design targets until measured.
 
 | Workload and Environment | Recommended Choice | Why |
 | --- | --- | --- |
 | Small local config or state (`<= 512 KiB to 1 MiB`, `<= ~1,000` rows) | Single atomic JSON file (not `fsqlite`) | Lower operational surface; diffable and inspectable without SQLite |
-| Multi-process local app, RPC server, desktop shell, CLI, or coding agent on local disk | `fsqlite` (`wal`) | Sub-millisecond reads, ~1 to 5 ms writes, zero `flock`, automatic crash recovery |
-| Disposable local cache where `$HOME` may sit on NFS or 9p (cloud-agent sandbox) | `fsqlite` (`wal`, `durability="cache"`) | Automatic read-only mount detection relocates live WAL onto verified local disk |
-| Durable store on NFS, 9p, or SMB with low-to-moderate write frequency, or immutable versioned artifacts | `fsqlite` (`snapshot`) | Lock-free `link(2)` CAS commits; zero `-shm`, zero `flock`, zero `fcntl` lock wedges |
-| Bursty concurrent writers sharing an NFS, 9p, or SMB directory | `fsqlite` (`snapshot` with `inbox/`) | Writers append small batch envelopes and coalesce snapshots to amortize $O(H)$ copy cost |
-| Structured metadata paired with payloads `>= 4 to 16 KiB` (documents, diffs, transcripts, media, HTTP responses) | `fsqlite` (`wal` or `snapshot`) with `blobs` | Keeps SQLite compact and fast while storing bodies as plain or CAS files under one authority model |
-| Read-only inspection by tools, backups, or guests on a `wal` directory without write permission | `read_only_guest()` or `seal()` | Avoids creating `-shm`/`-wal` sidecars or failing with `EACCES` / `EROFS` |
+| Multi-process local app, RPC server, desktop shell, CLI, or coding agent on local persistent disk | `fsqlite` (`wal`) | Design targets of sub-millisecond reads and ~1 to 5 ms writes, zero `flock`, automatic crash recovery |
+| Disposable local cache where `$HOME` may sit on NFS or 9p (cloud-agent sandbox) | `fsqlite` (`wal`, `durability="cache"`) | Read-only mount detection relocates live WAL onto verified `0700` local disk (including `tmpfs`/`ramfs`), with opt-in `allow_memory_fallback=True` |
+| Durable store on a qualified shared mount (initially NFSv4.1) with low-to-moderate write frequency, or immutable versioned artifacts | `fsqlite` (`snapshot`) | Local private SQLite staging plus irrevocable `link(2)` CAS commits; zero `-shm`, zero `flock`, zero shared-mount SQLite locks |
+| Bursty concurrent writers sharing a qualified shared mount | `fsqlite` (`snapshot` with `inbox/`) | Writers append small batch envelopes and coalesce snapshots to amortize $O(H)$ copy cost |
+| Structured metadata paired with payloads `>= 4 to 16 KiB` (documents, diffs, transcripts, media, HTTP responses) | `fsqlite` (`wal` or `snapshot`) with `blobs` | Keeps SQLite compact and fast while storing bodies in separated `blobs/cas/` or `blobs/cache/` trees under persisted authority metadata |
+| Read-only inspection by tools, backups, or guests on a `wal` directory | `read_only_guest()` (when SQLite coordination is permitted) or owner-produced `seal()` | Never uses `immutable=1` or raw file copies on live WAL; fails closed with `GuestReadRequiresExportError` when read-only export is required |
 | High-throughput multi-host OLTP or multi-tenant server state | PostgreSQL or dedicated service (not `fsqlite`) | Requires server-coordinated locking and network replication beyond shared-filesystem physics |
 | Live database inside Dropbox, iCloud Drive, OneDrive, or Google Drive | Unsupported; keep live store local and export via `seal()` | Consumer sync clients break atomic rename and link semantics and create conflicted file forks |
 
@@ -329,14 +397,18 @@ by asking which store owns ground truth:
 
 - **Files on disk are already authoritative** (for example, workspace source files,
   Markdown notes, or downloaded artifacts edited directly on disk): use **Model 1
-  (`ProjectionManifest`)** so SQLite stays a disposable, rebuildable index.
+  (`ProjectionManifest`)** so SQLite stays a disposable, rebuildable index verified with
+  pre/post `stat` stability checks.
 - **An upstream API or remote store is authoritative** (for example, cached GitHub
   responses, synced package metadata, or rendered previews): use **Model 2
-  (`CacheBlobs`)** so both SQLite and disk blobs evict and rebuild together.
+  (`CacheBlobs`)** under `blobs/cache/` so both SQLite and disk blobs evict and rebuild
+  together.
 - **Local application mutations are authoritative** (for example, local history,
   captured transcripts, or versioned attachments created by the app): use **Model 3
-  (`CasBlobs`)** so SQLite owns the pointer graph and write-ahead content-addressed
-  blobs with ABA-safe GC prevent dangling references and silent data loss.
+  (`CasBlobs`)** under `blobs/cas/` with persisted `blobs_mode`, transactional
+  `fsqlite_blob_refs`, dual-path durability barriers, and explicit quiescence
+  (`quiescent=True`) or `wal`-only serialized GC so dangling references and silent data
+  loss cannot occur.
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

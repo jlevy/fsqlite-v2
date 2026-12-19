@@ -22,9 +22,9 @@ re-implement the same fragile plumbing:
   instead of honoring `busy_timeout`.
 - **Reader-blocks-writer stalls** in rollback-journal mode when a long read holds out
   concurrent writers.
-- **The Unix `fcntl` close-drops-lock hazard**, where opening and closing an unrelated
-  file descriptor on an active SQLite file in one thread silently drops another thread’s
-  POSIX lock.
+- **The Unix `fcntl` close-drops-lock hazard**, where raw file-descriptor `open`/`close`
+  cycles on an active SQLite file or separately linked SQLite libraries in one process
+  silently drop another thread’s POSIX lock.
 - **Unreliable `flock` and WAL `-shm` on network mounts** (NFS, SMB, 9p, FUSE), which
   are common in cloud-agent sandboxes where `$HOME` is network-backed.
 - **WAL growth, freelist bloat, and descending-insert B-tree fragmentation** after bulk
@@ -34,40 +34,57 @@ re-implement the same fragile plumbing:
   files wastes 40x space on 4 KiB filesystem blocks.
 
 `fsqlite` solves these failure modes once behind one language-neutral directory contract
-(`f2.0`), with zero-dependency implementations in Python (`sqlite3`) and TypeScript
-(`node:sqlite`) plus a native Rust crate (`rusqlite`).
+(`f2.0`), targeting zero-dependency implementations in Python (`sqlite3`) and TypeScript
+(`node:sqlite`) plus a native Rust crate (`rusqlite`). Multi-language support,
+multi-host network mount support, and latency figures below are **design targets until
+measured** and validated against the shared conformance suite (`conformance/`).
 
 ## Core Capabilities
 
 - **Right engine for the filesystem (`wal` and `snapshot`):**
-  - **`wal` (default on verified local disk):** Hardened SQLite WAL (`>= 3.51.3`,
-    `BEGIN IMMEDIATE`, `busy_timeout`, jittered retry, long-lived per-process connection
-    guard, `(epoch, revision)` warm-cache hooks, `compact()`, `read_only_guest()`,
-    atomic `seal()`). Zero external `flock`, sub-millisecond reads, ~1 to 5 ms
-    multi-server writes, and instant crash recovery after `os._exit()` or `SIGKILL`.
-  - **`snapshot` (for NFS/9p/SMB mounts or immutable versioned exports):** Lock-free
-    atomic compare-and-swap publication via no-replace `link(2)` on commit manifests
-    (`commits/<N>.json` -> `snapshots/<N>-<uuid>.sqlite`), lock-free reader leases,
-    grace-period GC, reflink support, and an optional append-only `inbox/` for bursty
-    multi-writer batching.
-    Zero `flock`, zero `fcntl`, zero `-shm`, and zero `SIGKILL` lock wedges.
+  - **`wal` (default on verified local persistent disk):** Hardened SQLite WAL
+    (requiring patched SQLite `>= 3.51.3` by default, `BEGIN IMMEDIATE`,
+    single-invocation `write()` with opt-in `write_retryable()`, `busy_timeout`,
+    per-process connection guard with post-`fork()` rejection, `(epoch, revision)`
+    warm-cache hooks, `compact(vacuum=False)`, SQLite-coordinated `read_only_guest()`,
+    and atomic database-only `seal()`). Targets zero external `flock`, sub-millisecond
+    reads, ~1 to 5 ms multi-server writes (design targets until measured), and automatic
+    crash recovery after `os._exit()` or `SIGKILL`.
+  - **`snapshot` (for qualified shared mounts or immutable versioned exports):**
+    Lock-free atomic compare-and-swap publication via irrevocable no-replace `link(2)`
+    on gap-free commit manifests (`commits/<N>.json` -> `snapshots/<N>-<uuid>.sqlite`)
+    using local private SQLite staging, pin-then-revalidate reader leases,
+    retirement-time GC, reflink support on local filesystems, and an optional
+    append-only `inbox/` for bursty multi-writer batching.
+    Zero `flock`, zero shared-mount SQLite locks, zero `-shm`, and zero `SIGKILL` lock
+    wedges; shared-mount qualification is scoped to tested coherence profiles (initially
+    two-host NFSv4.1) rather than assumed across SMB, 9p, or FUSE.
 - **100% SQLite feature parity:** Both engines run ordinary SQLite with zero
   Session-extension dependency.
   FTS5, triggers, `ALTER TABLE` transactional migrations, `AUTOINCREMENT`,
   `ON CONFLICT`, virtual tables, `ANALYZE`, and ORMs work natively.
-- **Automatic cloud-agent cache safety:** Fast read-only OS mount detection (no
-  subprocess `flock` fork) refuses live WAL on non-local mounts, automatically relocates
-  disposable `durability="cache"` stores off NFS `$HOME` onto verified local
-  temp/runtime directories, and falls back cleanly when no local disk exists.
-- **First-class hybrid blobs (`blobs`):** Standardizes the three-tier split (flat JSON
-  <= 1 MiB, compact SQLite for > 1,000 rows and tiny < 2 to 4 KiB metadata, plain/CAS
-  disk files for >= 4 to 16 KiB blobs) across explicit authority models (`CacheBlobs`,
-  `CasBlobs`, and `ProjectionManifest`).
-- **Coarse `DirLock` (`mkdir`):** Replaces `flock` for directory-level maintenance
-  (`VACUUM`, mirror refreshes, staging, GC) with `owner.json` metadata, cancellable
-  polling, and instant same-host dead-PID (`ESRCH`) reclamation.
+- **Automatic cloud-agent cache safety:** Read-only OS mount detection (separating
+  `local_locks` from `persistent` so `tmpfs`/`ramfs` serve caches only, with zero
+  `flock` probes) refuses live `wal` on non-local or volatile authoritative mounts,
+  auto-relocates disposable `durability="cache"` stores off NFS `$HOME` onto verified
+  `0700` local directories (`FSQLITE_LOCAL_CACHE_ROOT`, `$XDG_RUNTIME_DIR`, or
+  `$TMPDIR`/`/tmp`), surfaces `effective_path` and `sharing_scope`, and keeps
+  process-local `:memory:` fallback strictly opt-in (`allow_memory_fallback=True`).
+- **First-class hybrid blobs (`blobs`):** Standardizes the three-tier split (`Tier 0`
+  flat atomic JSON <= 512 KiB to 1 MiB and <= ~1,000 rows, `Tier 1` compact SQLite for
+  `> 1,000` rows and tiny `< 2 to 4 KiB` metadata, `Tier 2` plain/CAS disk files for
+  `>= 4 to 16 KiB` payloads) across separated subtrees (`blobs/cas/` and `blobs/cache/`)
+  and explicit authority models (`CacheBlobs`, `CasBlobs` with persisted `blobs_mode`
+  and transactional `fsqlite_blob_refs`, and `ProjectionManifest`).
+- **Advisory coarse `DirLock`:** Replaces `flock` for directory-level maintenance
+  (`compact`, mirror refreshes, rebuilds, GC) via atomic rename of a non-empty staging
+  directory containing token-named `owner-<token>.json`, canonical cross-language host
+  and PID identity, cancellable polling, instant same-host dead-PID (`ESRCH`)
+  reclamation, and explicit quiescence (`quiescent=True`) for destructive maintenance
+  and authoritative GC unless resource-fenced.
 - **Polyglot parity:** One normative format (`f2.0`), one language-neutral black-box
-  conformance suite (`conformance/`), and one schema-agnostic operator CLI
+  conformance suite (`conformance/`), structural `recognize` vs.
+  deep `validate --deep`, and one schema-agnostic operator CLI
   (`fsqlite info | validate | stats | compact | seal | gc | doctor | fsinspect`).
 
 ## Repository Layout

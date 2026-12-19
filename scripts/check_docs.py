@@ -52,10 +52,11 @@ FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 INLINE_CODE_RE = re.compile(r"`+[^`\n]*`+")
 
 
-def iter_markdown_files() -> list[Path]:
+def iter_markdown_files(repo_dir: Path | None = None) -> list[Path]:
+    root = REPO_DIR if repo_dir is None else repo_dir
     results: list[Path] = []
-    for path in sorted(REPO_DIR.rglob("*.md")):
-        rel = path.relative_to(REPO_DIR)
+    for path in sorted(root.rglob("*.md")):
+        rel = path.relative_to(root)
         if any(part in SKIP_DIRS for part in rel.parts):
             continue
         results.append(path)
@@ -84,21 +85,44 @@ def strip_markdown_code(source: str) -> str:
     return INLINE_CODE_RE.sub("", "\n".join(prose_lines))
 
 
-def is_inside_repo(path: Path) -> bool:
+def extract_trailing_html_comment(source: str) -> str | None:
+    stripped = source.rstrip()
+    if not stripped.endswith("-->"):
+        return None
+    open_idx = stripped.rfind("<!--")
+    if open_idx == -1:
+        return None
+    body = stripped[open_idx + 4 : -3]
+    if "-->" in body:
+        return None
+    return body
+
+
+def is_inside_repo(path: Path, real_repo_dir: Path | None = None) -> bool:
+    root = REAL_REPO_DIR if real_repo_dir is None else real_repo_dir
     try:
-        path.relative_to(REAL_REPO_DIR)
+        path.relative_to(root)
         return True
     except ValueError:
         return False
 
 
-def check_file(path: Path) -> list[str]:
+def check_file(path: Path, repo_dir: Path | None = None) -> list[str]:
+    root = REPO_DIR if repo_dir is None else repo_dir
+    real_root = REAL_REPO_DIR if repo_dir is None else root.resolve()
     errors: list[str] = []
-    rel_posix = path.relative_to(REPO_DIR).as_posix()
+    rel_posix = path.relative_to(root).as_posix()
     source = path.read_text(encoding="utf-8")
 
     if MACHINE_PATH_RE.search(source):
         errors.append(f"{rel_posix}: contains a machine-local path")
+
+    prose = strip_markdown_code(source)
+    footer_count = prose.count(FOOTER_MARKER)
+    if footer_count > 1:
+        errors.append(
+            f"{rel_posix}: contains multiple common-doc-guidelines.md footers ({footer_count})"
+        )
 
     if rel_posix not in GENERATED_MARKDOWN:
         unmanaged = TBD_BLOCK_RE.sub("", source)
@@ -106,10 +130,21 @@ def check_file(path: Path) -> list[str]:
             errors.append(f"{rel_posix}: maintained prose contains an em dash or en dash")
         is_agent_prompt = any(rel_posix.startswith(prefix) for prefix in AGENT_PROMPT_PREFIXES)
         if not is_agent_prompt and not rel_posix.endswith(".tryscript.md"):
-            if FOOTER_MARKER not in source:
+            trailing_comment = extract_trailing_html_comment(source)
+            trailing_prose_comment = extract_trailing_html_comment(prose)
+            has_trailing_footer = (
+                trailing_comment is not None
+                and FOOTER_MARKER in trailing_comment
+                and trailing_prose_comment is not None
+                and FOOTER_MARKER in trailing_prose_comment
+            )
+            if footer_count == 0:
                 errors.append(f"{rel_posix}: missing required common-doc-guidelines.md footer")
+            elif not has_trailing_footer:
+                errors.append(
+                    f"{rel_posix}: common-doc-guidelines.md footer must appear in a trailing HTML comment at the end of the file"
+                )
 
-    prose = strip_markdown_code(source)
     for match in LINK_RE.finditer(prose):
         target = match.group(1).strip()
         if not target or target.startswith("#"):
@@ -125,7 +160,7 @@ def check_file(path: Path) -> list[str]:
             errors.append(f"{rel_posix}: link uses an absolute local path: {target}")
             continue
         resolved = (path.parent / unquote(rel_target)).resolve()
-        if not is_inside_repo(resolved):
+        if not is_inside_repo(resolved, real_root):
             errors.append(f"{rel_posix}: link escapes repository: {target}")
             continue
         if not resolved.exists():
@@ -135,11 +170,14 @@ def check_file(path: Path) -> list[str]:
     return errors
 
 
-def main() -> int:
-    files = iter_markdown_files()
+def main(repo_dir: Path | None = None) -> int:
+    files = iter_markdown_files(repo_dir)
+    if not files:
+        print("error: no Markdown files found to check", file=sys.stderr)
+        return 1
     all_errors: list[str] = []
     for path in files:
-        all_errors.extend(check_file(path))
+        all_errors.extend(check_file(path, repo_dir))
     if all_errors:
         for err in all_errors:
             print(f"error: {err}", file=sys.stderr)
