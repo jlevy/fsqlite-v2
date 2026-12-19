@@ -51,17 +51,18 @@ against `conformance/`.
   visible parent-ID topology from `/proc/self/mountinfo`; macOS `statfs` `MNT_LOCAL` in
   Python/Rust and read-only `/sbin/mount` cached per `st_dev` in Node), relocate
   disposable `durability="cache"` stores onto verified `0700` local storage
-  (`FSQLITE_LOCAL_CACHE_ROOT`, `$XDG_RUNTIME_DIR`, or `$TMPDIR`/`/tmp` keyed by
-  `sha256(utf8(realpath))[:32]`), surface `effective_path` and `sharing_scope`, and keep
-  process-local `:memory:` fallback strictly opt-in (`allow_memory_fallback=True`).
+  (`FSQLITE_LOCAL_CACHE_ROOT`, `$XDG_RUNTIME_DIR`, `$XDG_CACHE_HOME/fsqlite-cache`, or
+  `$TMPDIR`/`/tmp` keyed by `sha256(utf8(canonical_path))[:32]`), surface
+  `effective_path` and `sharing_scope`, and keep process-local `:memory:` fallback
+  strictly opt-in (`allow_memory_fallback=True`).
 - **Explicit durability barriers and fail-closed safety:** Enforce strict Apple/Darwin
   `fcntl(F_FULLFSYNC)` -> `F_BARRIERFSYNC (85)` -> `fsync` falling through ONLY on
-  `ENOTSUP`/`EINVAL`/`ENOTTY` (never masking `EIO`; Node/macOS error handling gated by
-  an explicit feasibility probe before Phase 3 freeze), separate inexpensive structural
-  `recognize()` from deep `validate(deep=True)` across all six recognition states
-  (`not-a-store`, `invalid`, `unsupported`, `corrupt`, `in-flight`, `healthy`), enforce
-  per-transaction `user_version <= handle.schema_version` ceilings before callback
-  entry, and fail closed on destructive maintenance.
+  `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}` (never masking `EIO`; Node/macOS error
+  handling gated by an explicit feasibility probe before Phase 3 freeze), separate
+  inexpensive structural `recognize()` from deep `validate(deep=True)` across all six
+  recognition states (`not-a-store`, `invalid`, `unsupported`, `corrupt`, `in-flight`,
+  `healthy`), enforce per-transaction `user_version <= handle.schema_version` ceilings
+  before callback entry, and fail closed on destructive maintenance.
 - **First-class hybrid blob storage:** Standardize the three-tier storage split
   (`Tier 0` flat atomic JSON `<= 512 KiB to 1 MiB` and `<= ~1,000` rows, `Tier 1`
   compact SQLite for `> 1,000` rows and tiny `< 2 to 4 KiB` metadata, `Tier 2` plain or
@@ -159,7 +160,7 @@ freezing the full cross-language `f2.0` contract:
    - run the standalone **Node/macOS feasibility probe (`A17`)** validating read-only
      `/sbin/mount` cached per `st_dev` and bundled libuv `fs.fsyncSync` error handling
      on injected `EIO` vs.
-     `ENOTSUP`/`EINVAL`/`ENOTTY`.
+     `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}`.
 3. **Phase 2B (Hybrid `blobs`, Lock-Free `snapshot`, and `inbox/` in Python):** Complete
    `blobs` (`CacheBlobs`, `CasBlobs`, `ProjectionManifest`), `SnapshotStore`, `inbox/`,
    and `gc` once the protocol model validates all invariants.
@@ -211,9 +212,9 @@ naming and error types (detailed language conventions live in
 | Opt-in replay-safe write (caller guarantees idempotency) | `store.write_retryable(fn)` | `store.writeRetryable(fn)` | `store.write_retryable(\|tx\| ...)` |
 | Consistent read / freshness-probed latest read (`snapshot`) | `store.read(fn)` / `store.read_latest(fn)` | `store.read(fn)` / `store.readLatest(fn)` | `store.read(\|conn\| ...)` / `store.read_latest(\|conn\| ...)` |
 | Warm RAM cache hook (single-tx snapshot over stable explicit PKs) | `store.cached_projection(key, loader)` | `store.cachedProjection(key, loader)` | `store.cached_projection(key, loader)` |
-| Online compaction (inspects `(busy, log, checkpointed)`; `vacuum=True` rotates `epoch` pre-vacuum + second `TRUNCATE`) | `store.compact(vacuum=False, ...)` | `store.compact({ vacuum?: boolean, ... })` | `store.compact(options)` |
+| Online compaction (`PRAGMA optimize;` before `PRAGMA wal_checkpoint(TRUNCATE);` inspecting `(busy, log, checkpointed)`; `vacuum=True` rotates `epoch` before and immediately after `VACUUM` + second `TRUNCATE`) | `store.compact(vacuum=False, ...)` | `store.compact({ vacuum?: boolean, ... })` | `store.compact(options)` |
 | Atomic database-only immutable export (reports `has_external_blobs`) | `store.seal(dest, ...)` | `store.seal(dest, options)` | `store.seal(dest, options)` |
-| Structural recognition and deep verification (reports `depth`) | `recognize_store(path)` / `validate_store(path, deep=False)` / `store.validate(deep=False)` | `recognizeStore(path)` / `validateStore(path, { deep?: boolean })` / `store.validate(options)` | `recognize_store(path)` / `validate_store(path, deep)` / `store.validate(deep)` |
+| Structural recognition and deep verification (reports `depth`; optional `blobs` hash check) | `recognize_store(path)` / `validate_store(path, deep=False, blobs=False)` / `store.validate(deep=False, blobs=False)` | `recognizeStore(path)` / `validateStore(path, { deep?: boolean, blobs?: boolean })` / `store.validate(options)` | `recognize_store(path)` / `validate_store(path, options)` / `store.validate(options)` |
 | Garbage collection (explicit quiescence default; aborts on missing/malformed `fsqlite_blob_refs`) | `store.gc(quiescent=True, ...)` | `store.gc({ quiescent?: boolean, ... })` | `store.gc(options)` |
 | Read-only guest view (SQLite-coordinated or fails closed with `GuestReadRequiresExportError`) | `store.read_only_guest()` / `open_read_only_guest(path)` | `store.readOnlyGuest()` / `openReadOnlyGuest(path)` | `store.read_only_guest()` / `open_read_only_guest(path)` |
 | Hybrid blobs (separated `blobs/cas/` and `blobs/cache/`, persisted `blobs_mode` and `fsqlite_blob_refs`) | `store.blobs` (`CacheBlobs`, `CasBlobs`, `ProjectionManifest`) | `store.blobs` (`CacheBlobs`, `CasBlobs`, `ProjectionManifest`) | `store.blobs()` (`CacheBlobs`, `CasBlobs`, `ProjectionManifest`) |
@@ -223,40 +224,44 @@ naming and error types (detailed language conventions live in
 ### CLI Subcommand Contract
 
 Every language package installs an `fsqlite` executable with identical flags, strict
-JSON acceptance rules, canonical `--json` result and error schemas, nondeterministic
-field normalization (`A23`), and exit codes (`0`, `1`, `2`, `3`, `4`) defined in
-[docs/format-spec.md](../../../format-spec.md):
+JSON acceptance rules, canonical `--json` result and error schemas across the full
+`--json` subcommand set (`info`, `validate`, `stats`, `doctor`, `fsinspect`, `compact`,
+`gc`, `seal`), nondeterministic field normalization (`A23`), and exit codes (`0`, `1`,
+`2`, `3`, `4`) defined in [docs/format-spec.md](../../../format-spec.md):
 
 - `fsqlite info <path> [--json]`: run inexpensive structural `recognize()`
   (`depth: "structural"`), reporting `f2.0` metadata, `blobs_mode`, active engine,
   SQLite version, caller `user_version`, mount locality, `effective_path`, and
   `sharing_scope`.
-- `fsqlite validate <path> [--deep] [--json]`: default `deep=False` runs structural
-  checks (`depth: "structural"`); `--deep` (`deep=True`) verifies `application_id`,
-  `fsqlite_meta(store_id)`, `quick_check`, `foreign_key_check`, snapshot manifest
-  SHA-256 and bytes, and `fsqlite_blob_refs` (`depth: "deep"`).
+- `fsqlite validate <path> [--deep] [--blobs] [--json]`: default `deep=False` runs
+  structural checks (`depth: "structural"`); `--deep` (`deep=True`) verifies
+  `application_id`, `fsqlite_meta(store_id)`, `quick_check`, `foreign_key_check`,
+  snapshot manifest SHA-256 and bytes, and `fsqlite_blob_refs` (`depth: "deep"`);
+  `--blobs` additionally verifies referenced `blobs/cas/` payloads hash to their
+  filenames.
 - `fsqlite stats <path> [--json]`: report database, WAL (against soft targets), and
   freelist sizes, page utilization, snapshot and lease counts, and `blobs/cas/` plus
   `blobs/cache/` tier metrics.
-- `fsqlite compact <path> [--vacuum] [--json]`: default (`vacuum=False`) runs advisory
-  `DirLock`-guarded `wal_checkpoint(TRUNCATE)` inspecting `(busy, log, checkpointed)`
-  plus `PRAGMA optimize`; `--vacuum` adds pre-vacuum `epoch` rotation, fail-closed
-  `VACUUM`, and a second `wal_checkpoint(TRUNCATE)`.
-- `fsqlite seal <path> <dest> [--json]`: atomically export an immutable, database-only
-  single-file SQLite snapshot free of parent lock directories and WAL sidecars,
-  surfacing `has_external_blobs` when external blobs are configured.
-- `fsqlite gc <path> [--quiescent] [--dry-run] [--json]`: reclaim retired snapshots
-  (measured from superseding `commits/<K+1>.json` via `fs_now`, retaining gap-free
-  commit receipts), stale reader leases, and unreferenced `blobs/cas/` entries via
-  persisted `blobs_mode` and `fsqlite_blob_refs`; requires `--quiescent` for
-  authoritative `CasBlobs` and final-name snapshot orphans (aborting with zero deletions
-  on missing/malformed metadata).
 - `fsqlite doctor <path> [--json]`: audit mount locality (`local_locks` and
   `persistent`), patched SQLite version floor (`>= 3.51.3`), permissions, advisory lock
   health, and WAL or freelist status against soft targets.
 - `fsqlite fsinspect <path> [--json]`: run the read-only OS mount-locality probe and
   report mount ID / visible mount point, `local_locks`, `persistent`, `effective_path`,
   and `sharing_scope` without modifying disk.
+- `fsqlite compact <path> [--vacuum] [--json]`: default (`vacuum=False`) runs advisory
+  `DirLock`-guarded `PRAGMA optimize;` BEFORE `PRAGMA wal_checkpoint(TRUNCATE);`
+  inspecting `(busy, log, checkpointed)`; `--vacuum` adds pre-vacuum `epoch` rotation
+  (crash safety), fail-closed `VACUUM`, immediate post-vacuum `epoch` rotation (closing
+  the concurrent-reader window), and a second `PRAGMA wal_checkpoint(TRUNCATE);`.
+- `fsqlite gc <path> [--quiescent] [--dry-run] [--json]`: reclaim retired snapshots
+  (measured from superseding `commits/<K+1>.json` via `fs_now`, retaining gap-free
+  commit receipts), stale reader leases, and unreferenced `blobs/cas/` entries via
+  persisted `blobs_mode` and `fsqlite_blob_refs`; requires `--quiescent` for
+  authoritative `CasBlobs` and final-name snapshot orphans (aborting with zero deletions
+  on missing/malformed metadata).
+- `fsqlite seal <path> <dest> [--json]`: atomically export an immutable, database-only
+  single-file SQLite snapshot free of parent lock directories and WAL sidecars,
+  surfacing `has_external_blobs` when external blobs are configured.
 
 ## Implementation Plan
 
@@ -274,20 +279,22 @@ field normalization (`A23`), and exit codes (`0`, `1`, `2`, `3`, `4`) defined in
   rejection (`NewerSchemaError`) across live v1 handles through v2 migrations including
   snapshot retries (`A13`), and non-root `EACCES` permission probes gated by
   `make permission-bits`.
-- [ ] **Portable CLI golden contract (`A23`):** Author canonical CLI flag matrices,
-  `--json` success and error schemas, explicit nondeterministic-field normalizers, and
-  expected JSON/exit-code pairs (`0`, `1`, `2`, `3`, `4`) under `conformance/cli/` for
-  `info`, `validate`, `stats`, `compact`, `seal`, `gc`, `doctor`, and `fsinspect` before
-  using any implementation as an oracle.
+- [ ] **Portable CLI golden contract (`A23`):** Author canonical CLI flag matrices
+  (including `validate [--deep] [--blobs]`), `--json` success and error schemas,
+  explicit nondeterministic-field normalizers, and expected JSON/exit-code pairs (`0`,
+  `1`, `2`, `3`, `4`) under `conformance/cli/` for the consistent `--json` subcommand
+  set (`info`, `validate`, `stats`, `doctor`, `fsinspect`, `compact`, `gc`, and `seal`)
+  before using any implementation as an oracle.
 - [ ] **Mount-locality, relocation, and durability barrier fixtures (`A16`, `A17`,
   `A21`):** Define Linux `/proc/self/mountinfo` hidden-child and mount-ID topology
   fixtures plus `local_locks` vs.
   `persistent` classification (`tmpfs`/`ramfs` accepted for `durability="cache"` only,
   `A16`), macOS APFS/NFS/FUSE mount admission and initial `EIO` vs.
-  `ENOTSUP`/`EINVAL`/`ENOTTY` durability fault injection for files and directories
-  (`A17`), and cross-process relocation tests covering `sha256(utf8(realpath))[:32]`,
-  `FSQLITE_LOCAL_CACHE_ROOT`, strict `0700` `fstat`, `effective_path`/`sharing_scope`,
-  and opt-in `allow_memory_fallback=True` (`A21`).
+  `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}` durability fault injection for files and
+  directories (`A17`), and cross-process relocation tests covering
+  `sha256(utf8(canonical_path))[:32]`, `FSQLITE_LOCAL_CACHE_ROOT`,
+  `$XDG_CACHE_HOME/fsqlite-cache`, strict `0700` `fstat`,
+  `effective_path`/`sharing_scope`, and opt-in `allow_memory_fallback=True` (`A21`).
 - [ ] **Cross-process `wal` concurrency, guest-read, compaction, and thread/`fork()`
   harness specs (`A3`, `A12`, `A15`, `A20`, `A26`):** Specify multi-server stress and
   interleaving schedules covering:
@@ -299,10 +306,11 @@ field normalization (`A23`), and exit codes (`0`, `1`, `2`, `3`, `4`) defined in
     invocation counts and one committed result, plus same-connection `SQLITE_LOCKED`
     handling (`A12`);
   - `cached_projection` single-transaction rows plus `(epoch, revision)` over stable
-    explicit primary keys, same- and cross-connection `compact(vacuum=True)` pre-vacuum
-    `epoch` bump and mid-compaction interruption (`A15`);
-  - soft WAL targets with pinned readers growing `-wal`, `compact(vacuum=False)`
-    inspecting `(busy, log, checkpointed)`, and post-`VACUUM` second `TRUNCATE` (`A20`);
+    explicit primary keys, same- and cross-connection `compact(vacuum=True)` pre- and
+    post-vacuum `epoch` rotations and mid-compaction interruption (`A15`);
+  - soft WAL targets with pinned readers growing `-wal`, `compact(vacuum=False)` running
+    `PRAGMA optimize;` before `PRAGMA wal_checkpoint(TRUNCATE);` and inspecting
+    `(busy, log, checkpointed)`, and post-`VACUUM` second `TRUNCATE` (`A20`);
   - whole-callback thread ownership, post-`fork()` handle rejection, and raw-FD
     close-drops-lock regressions (`A26`).
 - [ ] **Cross-process `snapshot` CAS, shared-mount coherence, local staging, and GC
@@ -358,13 +366,13 @@ the distributed snapshot and online blob GC layers:
   14-day cooldown in `.github/dependabot.yml`.
 - [ ] **Implement durability, mount detection, and advisory `DirLock`:** Build strict OS
   durability (`F_FULLFSYNC` -> `F_BARRIERFSYNC (85)` -> `fsync` falling through only on
-  `ENOTSUP`/`EINVAL`/`ENOTTY`, never masking `EIO`), read-only `mount` detection (Linux
-  mount ID / visible parent-ID topology, `local_locks` vs.
+  `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}`, never masking `EIO`), read-only `mount`
+  detection (Linux mount ID / visible parent-ID topology, `local_locks` vs.
   `persistent`, macOS `statfs`, `FSQLITE_LOCAL_CACHE_ROOT` +
-  `sha256(utf8(realpath))[:32]`, strict `0700` `fstat`,
-  `effective_path`/`sharing_scope`, opt-in `allow_memory_fallback=True`), and advisory
-  `DirLock` (`locks/.tmp-<token>/owner-<token>.json` atomic rename, canonical wire
-  units, `unlink` + `rmdir` release, cancellable polling).
+  `$XDG_CACHE_HOME/fsqlite-cache` + `sha256(utf8(canonical_path))[:32]`, strict `0700`
+  `fstat`, `effective_path`/`sharing_scope`, opt-in `allow_memory_fallback=True`), and
+  advisory `DirLock` (`locks/.tmp-<token>/owner-<token>.json` atomic rename, canonical
+  wire units, `unlink` + `rmdir` release, cancellable polling).
 - [ ] **Implement structural/deep recognition, `LocalStore` (`wal`), and `seal()`:**
   Build create-only `locks/init.lock/` and `fsqlite_meta(store_id)` initialization,
   structural `recognize()` vs.
@@ -374,13 +382,15 @@ the distributed snapshot and online blob GC layers:
   guard with whole-callback thread ownership and post-`fork()` rejection,
   per-transaction `user_version <= handle.schema_version` checks, `(epoch, revision)`
   single-tx `cached_projection` over stable explicit PKs, `compact(vacuum=False)`
-  (inspecting `(busy, log, checkpointed)`, pre-vacuum `epoch` bump, post-vacuum second
-  `TRUNCATE`), SQLite-coordinated `read_only_guest()` (failing closed with
-  `GuestReadRequiresExportError`), and atomic database-only `seal()`.
-- [ ] **Wire core CLI slice and dogfood early:** Expose `info`, `validate`, `stats`,
-  `compact`, `seal`, `doctor`, and `fsinspect`, pass the Phase 2A subset of
-  `conformance/`, and dogfood immediately on real multi-server repository-cache
-  workloads (50k-row descending backfills and cloud-agent NFS `$HOME` cache relocation).
+  (`PRAGMA optimize;` before `PRAGMA wal_checkpoint(TRUNCATE);` inspecting
+  `(busy, log, checkpointed)`, plus pre- and post-vacuum `epoch` rotations and
+  post-vacuum second `TRUNCATE`), SQLite-coordinated `read_only_guest()` (failing closed
+  with `GuestReadRequiresExportError`), and atomic database-only `seal()`.
+- [ ] **Wire core CLI slice and dogfood early:** Expose `info`, `validate` (with
+  `--deep` and `--blobs`), `stats`, `doctor`, `fsinspect`, `compact`, and `seal`, pass
+  the Phase 2A subset of `conformance/`, and dogfood immediately on real multi-server
+  repository-cache workloads (50k-row descending backfills and cloud-agent NFS `$HOME`
+  cache relocation).
 
 ### Parallel Pre-Freeze Gates (Before Phase 2B and Phase 3 Freeze)
 
@@ -396,7 +406,7 @@ multi-writer protocols and TypeScript macOS contract:
 - [ ] **Node/macOS feasibility probe (`A17`):** Run standalone Node 22.18+ and 24.x
   probes on macOS testing (a) read-only `/sbin/mount` cached per `st_dev` across APFS,
   NFS, and FUSE mounts, and (b) bundled libuv `fs.fsyncSync` behavior under injected
-  initial `EIO` vs. `ENOTSUP`/`EINVAL`/`ENOTTY` for files and directories.
+  initial `EIO` vs. `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}` for files and directories.
   Record the Phase 3 scope decision (approved zero-native-dependency mechanism vs.
   explicitly narrowed Node/macOS authoritative support) before freezing Phase 3.
 
@@ -491,10 +501,11 @@ multi-writer protocols and TypeScript macOS contract:
   orphan, and malformed `fsqlite_blob_refs` (`A10`), `locks/init.lock/` boundary crashes
   (`A11`), single-invocation `write()` vs.
   `write_retryable()` post-callback conflicts (`A12`), `cached_projection` single-tx and
-  pre-vacuum `epoch` bump (`A15`), soft WAL targets with pinned readers and
-  post-`VACUUM` second `TRUNCATE` (`A20`), cross-env cache relocation and opt-in
-  `:memory:` (`A21`), whole-callback thread ownership and post-`fork()` rejection
-  (`A26`), and `ProjectionManifest` concurrent file replacement (`A27`).
+  pre- and post-vacuum `epoch` rotations (`A15`), soft WAL targets with pinned readers,
+  `PRAGMA optimize;` before `TRUNCATE`, and post-`VACUUM` second `TRUNCATE` (`A20`),
+  cross-env cache relocation and opt-in `:memory:` (`A21`), whole-callback thread
+  ownership and post-`fork()` rejection (`A26`), and `ProjectionManifest` concurrent
+  file replacement (`A27`).
 - **Multi-process `SIGKILL` crash injection:** Spawn real child processes and kill them
   with `SIGKILL` (or `os._exit`) across every `init()`, `wal` write, `compact()`,
   `seal()`, `snapshot` local staging, transfer, and `link(2)` publication, `CasBlobs`
@@ -594,9 +605,9 @@ until confirmed or revised by the maintainer.
   - **Provisional default:** Resolve via the standalone Node/macOS feasibility probe
     testing read-only `/sbin/mount` cached per `st_dev` and libuv `fs.fsyncSync` error
     handling under injected `EIO` vs.
-    `ENOTSUP`/`EINVAL`/`ENOTTY`. If no approved zero-native-dependency runtime mechanism
-    avoids `EIO` masking, explicitly narrow Node/macOS authoritative support rather than
-    silently relaxing durability or adding a native dependency.
+    `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}`. If no approved zero-native-dependency
+    runtime mechanism avoids `EIO` masking, explicitly narrow Node/macOS authoritative
+    support rather than silently relaxing durability or adding a native dependency.
   - **Trade-off:** Keeps TypeScript zero-dependency and honest about Apple hardware
     flush error semantics until Node/libuv fixes error discrimination or an approved
     runtime mechanism is verified.

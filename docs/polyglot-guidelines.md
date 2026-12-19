@@ -90,17 +90,18 @@ A power loss after `fsync(2)` can still lose acknowledged commits.
 
 Every durable file commit and parent-directory barrier on Apple platforms MUST implement
 the exact three-step fallback chain and MUST fall through ONLY on unsupported-operation
-errors (`ENOTSUP`, `EINVAL`, `ENOTTY`), NEVER masking `EIO`, `ENOSPC`, `EBADF`, or
-`EACCES`:
+errors (`{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}`), NEVER masking `EIO`, `ENOSPC`,
+`EBADF`, `EACCES`, or `EROFS`:
 
 1. Call `fcntl(fd, F_FULLFSYNC)` (`51`) first (flushes the drive write cache on APFS and
    HFS+).
-2. If that fails with `ENOTSUP`, `EINVAL`, or `ENOTTY` (for example on certain external
-   or virtual filesystems), fall back to `fcntl(fd, F_BARRIERFSYNC)` (Darwin constant
-   `85`, enforcing a write-ordering barrier).
-3. Fall back to POSIX `fsync(fd)` only when neither Darwin `fcntl` command is supported.
-4. Propagate `EIO`, `ENOSPC`, `EBADF`, `EACCES`, or any other non-unsupported error
-   immediately.
+2. If that fails with `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}` (for example on certain
+   external or virtual filesystems), fall back to `fcntl(fd, F_BARRIERFSYNC)` (Darwin
+   constant `85`, enforcing a write-ordering barrier).
+3. Fall back to POSIX `fsync(fd)` only when `F_BARRIERFSYNC` also fails with
+   `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}`.
+4. Propagate `EIO`, `ENOSPC`, `EBADF`, `EACCES`, `EROFS`, or any other non-unsupported
+   error immediately.
 
 Apply this barrier both to the staged file descriptor before publication and to the
 parent directory descriptor (`O_RDONLY | O_DIRECTORY`) immediately after atomic
@@ -109,29 +110,31 @@ parent directory descriptor (`O_RDONLY | O_DIRECTORY`) immediately after atomic
 Per-language implementation rules:
 
 - **Python:** Implement one shared `fsync_durable(fd)` helper calling
-  `fcntl.fcntl(fd, fcntl.F_FULLFSYNC)`, falling back strictly on `ENOTSUP`, `EINVAL`, or
-  `ENOTTY` to `fcntl.fcntl(fd, 85)` (`F_BARRIERFSYNC`), and finally `os.fsync(fd)`.
-  Never mask `EIO` and never call bare `os.fsync()` on durable commit paths or directory
-  barriers. Mount inspection calls Darwin `statfs(2)` directly via `ctypes`.
+  `fcntl.fcntl(fd, fcntl.F_FULLFSYNC)`, falling back strictly on
+  `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}` to `fcntl.fcntl(fd, 85)` (`F_BARRIERFSYNC`),
+  and finally `os.fsync(fd)`. Never mask `EIO` and never call bare `os.fsync()` on
+  durable commit paths or directory barriers.
+  Mount inspection calls Darwin `statfs(2)` directly via `ctypes`.
 - **Rust:** Do not rely on `File::sync_all()` alone for uniform `F_BARRIERFSYNC`
   fallback, error discrimination, or directory descriptors across targets.
   Centralize `libc::fcntl(fd, libc::F_FULLFSYNC)` -> `libc::fcntl(fd, 85)` ->
-  `libc::fsync(fd)` (falling through strictly on `ENOTSUP`/`EINVAL`/`ENOTTY`, never
-  masking `EIO`) inside one audited `fsync_durable` helper in `fsqlite-core`, isolating
-  `unsafe` strictly inside that small platform module alongside Darwin `statfs(2)`.
+  `libc::fsync(fd)` (falling through strictly on
+  `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}`, never masking `EIO`) inside one audited
+  `fsync_durable` helper in `fsqlite-core`, isolating `unsafe` strictly inside that
+  small platform module alongside Darwin `statfs(2)`.
 - **TypeScript (Node.js) on macOS (explicit feasibility constraints):** Two Node runtime
   limits on Darwin must be handled honestly without silently relaxing durability or
   adding native C/N-API dependencies:
   1. **Bundled libuv `fs.fsyncSync` `EIO`-masking caveat:** Bundled libuv in Node 22.18
      and 24.x attempts `F_FULLFSYNC` and `F_BARRIERFSYNC` internally, but falls through
-     to the next call on *any* error rather than only `ENOTSUP`, `EINVAL`, or `ENOTTY`.
-     If `F_FULLFSYNC` fails with `EIO` and a fallback succeeds, JavaScript cannot
-     recover the masked `EIO`. Route all barriers through one centralized module
-     (`fsyncFileDurable` and `fsyncDirDurable`), run the Phase 3 Node/macOS feasibility
-     probe injecting initial `EIO` versus unsupported-operation errors on files and
-     directories, and before freezing Phase 3 either demonstrate an approved
-     zero-native-dependency runtime mechanism satisfying strict error propagation or
-     explicitly narrow Node/macOS authoritative support.
+     to the next call on *any* error rather than only
+     `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}`. If `F_FULLFSYNC` fails with `EIO` and a
+     fallback succeeds, JavaScript cannot recover the masked `EIO`. Route all barriers
+     through one centralized module (`fsyncFileDurable` and `fsyncDirDurable`), run the
+     Phase 3 Node/macOS feasibility probe injecting initial `EIO` versus
+     unsupported-operation errors on files and directories, and before freezing Phase 3
+     either demonstrate an approved zero-native-dependency runtime mechanism satisfying
+     strict error propagation or explicitly narrow Node/macOS authoritative support.
   2. **Read-only mount inspection on macOS:** Node’s `fs.statfsSync` exposes neither
      Darwin `MNT_LOCAL` flags nor `f_fstypename`. On macOS, Node mount inspection uses a
      read-only `/sbin/mount` lookup cached per `st_dev` (still writing nothing to disk
@@ -352,12 +355,13 @@ exit-code pairs:
   fields like `app_id` and `version`, reject invalid UTF-8 or trailing bytes, enforce
   exact byte caps (`<= 64 KiB` descriptors, `<= 16 KiB` manifests/leases/owner files),
   and apply uniform unknown-field rules defined in [format-spec.md](format-spec.md).
-- **Canonical CLI flags and structured result/error schemas:** Every CLI subcommand
-  (`info`, `validate`, `stats`, `compact`, `seal`, `gc`, `doctor`, `fsinspect`) shares
-  identical flag spellings, `--json` result schemas (including `depth` on
-  `info`/`validate`, `effective_path`/`sharing_scope` on `info`/`fsinspect`, and
-  `has_external_blobs` on `seal`), structured `--json` error envelopes, and process exit
-  codes (`0`, `1`, `2`, `3`, `4`).
+- **Canonical CLI flags and structured result/error schemas:** Every `--json` CLI
+  subcommand (`info`, `validate`, `stats`, `doctor`, `fsinspect`, `compact`, `gc`,
+  `seal`) shares identical flag spellings (including `validate [--deep] [--blobs]`),
+  `--json` result schemas (including `depth` and `checks` on `info`/`validate`,
+  `effective_path`/`sharing_scope` on `info`/`fsinspect`, and `has_external_blobs` on
+  `seal`), structured `--json` error envelopes, and process exit codes (`0`, `1`, `2`,
+  `3`, `4`).
 - **Deterministic normalization of nondeterministic fields:** Golden comparisons apply
   an explicit normalizer replacing generated UUIDs (`store_id`, `attempt_id`, `token`,
   `epoch`), RFC 3339 timestamps, live PIDs, hostnames, absolute paths, and OS-specific
@@ -396,9 +400,10 @@ Declarative JSON test cases, raw-byte fixtures, and pre-built store trees exerci
 ### Portable CLI Exit-Code Goldens
 
 Golden tests verify human-readable output structure, `--json` result and error schemas,
-canonical CLI flags, and exact process exit codes for every CLI subcommand (`info`,
-`validate`, `stats`, `compact`, `seal`, `gc`, `doctor`, `fsinspect`) across Python,
-TypeScript, and Rust using the shared normalization contract above.
+canonical CLI flags (including `validate [--deep] [--blobs]`), and exact process exit
+codes for every `--json` CLI subcommand (`info`, `validate`, `stats`, `doctor`,
+`fsinspect`, `compact`, `gc`, `seal`) across Python, TypeScript, and Rust using the
+shared normalization contract above.
 
 ### Cross-Language Interoperability Matrix
 
@@ -407,8 +412,9 @@ Automated matrix tests verify full pairwise interoperability (`Python <-> TypeSc
 
 1. Create and populate a `wal` store (with FTS5, triggers, and `CasBlobs` registered in
    `fsqlite_blob_refs`) in Runtime A; after Runtime A exits, open, query, validate
-   (`--deep`), compact, garbage-collect (`--quiescent` with one live hash, one orphan,
-   and a malformed-registry zero-deletion negative check), and seal it in Runtime B.
+   (`--deep --blobs`), compact, garbage-collect (`--quiescent` with one live hash, one
+   orphan, and a malformed-registry zero-deletion negative check), and seal it in
+   Runtime B.
 2. Publish multiple `snapshot` generations (and `inbox/` batches) from Runtime A and
    Runtime B concurrently; validate gap-free commit receipts, pin-then-revalidate reader
    leases, and retirement-time GC results from Runtime C.
@@ -437,8 +443,9 @@ Parity tests explicitly exercise failure paths rather than happy paths alone:
   unreadable destinations, and post-link sync failures raising
   `CommitOutcomeUnknownError`), test single-invocation `write()` vs.
   `write_retryable()` post-callback conflicts, inject initial `EIO` vs.
-  `ENOTSUP` on durability barriers, and run multi-process `os._exit()` / `SIGKILL` loops
-  asserting zero wedged locks, zero torn reads, and clean recovery on the next open.
+  `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}` on durability barriers, and run multi-process
+  `os._exit()` / `SIGKILL` loops asserting zero wedged locks, zero torn reads, and clean
+  recovery on the next open.
 - **Explicit network-mount test separation:** Local CI runs single-host POSIX,
   hidden-child Linux mount-topology, and simulated-mount detection tests.
   Real cross-host NFSv4.1 behavior is validated in a dedicated opt-in two-host harness

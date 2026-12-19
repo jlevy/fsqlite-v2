@@ -274,8 +274,9 @@ modifying any shared payload path (`data.sqlite`, `commits/`, `snapshots/`, `lea
      `durability`, `blobs_mode`, and `app_id` match the requested options, open the
      existing store; if any requested option conflicts with the existing descriptor,
      fail closed with `IncompatibleStoreOptionsError` (`exit 1`).
-2. **Acquire durable create-only `locks/init.lock/`:** Ensure `<store_dir>` (`0700`) and
-   `<store_dir>/locks/` (`0700`) exist (syncing parents on creation).
+2. **Acquire durable create-only `locks/init.lock/` and execute mandatory post-lock
+   re-check:** Ensure `<store_dir>` (`0700`) and `<store_dir>/locks/` (`0700`) exist
+   (syncing parents on creation).
    Acquire `locks/init.lock/` using the atomic `DirLock` publication protocol (defined
    under Directory Lock Contract below), recording an `intent` object inside
    `locks/init.lock/owner-<token>.json`:
@@ -292,6 +293,34 @@ modifying any shared payload path (`data.sqlite`, `commits/`, `snapshots/`, `lea
    Execute `sync_file` on `owner-<token>.json`, `sync_dir` on the staging directory,
    atomic `rename` to `locks/init.lock/`, and `sync_dir` on `locks/` BEFORE creating any
    shared payload name.
+   **IMMEDIATELY after acquiring `locks/init.lock/`** (before creating any engine
+   directory, blob directory, or payload file):
+   - **Re-check `<store_dir>/fsqlite.json`:** If `fsqlite.json` now exists (because a
+     racing winner completed initialization and released `locks/init.lock/` between Step
+     1 and Step 2), release `locks/init.lock/` cleanly (compare-and-delete plus
+     `sync_dir(locks/)`) without creating or modifying any files, then apply Step 1
+     (`StoreAlreadyExistsError` for strict `init()`; open existing store on matching
+     options or raise `IncompatibleStoreOptionsError` on conflicting options for
+     `open_or_create()`).
+   - **Inspect surviving baseline artifacts:** Check `<store_dir>` for pre-existing
+     baseline artifacts (`data.sqlite`, `commits/`, `snapshots/`,
+     `commits/000000000001.json`) left by an interrupted prior initializer:
+     - If artifacts of a **conflicting engine** exist (for example, `data.sqlite` when
+       initializing `snapshot`, or `commits/`/`snapshots/` when initializing `wal`),
+       release `locks/init.lock/` cleanly and fail closed (`StoreAlreadyExistsError` for
+       strict `init()`; `IncompatibleStoreOptionsError` for `open_or_create()`) without
+       creating or mutating any files.
+     - If a same-engine baseline already exists without `fsqlite.json`: for strict
+       `init()`, release `locks/init.lock/` cleanly and fail closed with
+       `StoreAlreadyExistsError`. For idempotent `open_or_create()`, validate the
+       surviving baseline’s SQLite header and `fsqlite_meta` (`format == "f2.0"`,
+       matching `engine`, `blobs_mode`, and `app_id`, plus for `snapshot` a valid
+       `commits/000000000001.json` whose `store_id` equals its snapshot’s
+       `fsqlite_meta.store_id`); if compatible, adopt the surviving baseline’s
+       `fsqlite_meta.store_id` so Step 5’s `fsqlite.json.store_id` matches it exactly
+       and proceed to complete any missing directories and Step 5; otherwise release
+       `locks/init.lock/` cleanly and fail closed (`IncompatibleStoreOptionsError` on
+       option conflict, or `corrupt`/`IoError` on an invalid or unreadable baseline).
 3. **Contention, compatible resume, and conflicting-option refusal:** If
    `locks/init.lock/` already exists:
    - If held by a live initializer, wait up to the caller’s deadline (`LockTimeoutError`
@@ -301,17 +330,25 @@ modifying any shared payload path (`data.sqlite`, `commits/`, `snapshots/`, `lea
      - **Compatible resume:** Permitted ONLY when `fsqlite.json` is absent AND the
        caller invoked idempotent `open_or_create()` with options (`engine`,
        `durability`, `blobs_mode`, `app_id`) matching the recorded `intent` (and
-       matching any already-created baseline’s `fsqlite_meta`). Reclaim `init.lock`
-       adopting the recorded `store_id` if a baseline carrying that `store_id` already
-       exists, complete missing baseline steps, and publish `fsqlite.json` last.
+       matching any already-created baseline’s `fsqlite_meta`). Reclaim `init.lock`,
+       re-run Step 2’s mandatory post-lock re-check, adopt any surviving baseline’s
+       `fsqlite_meta.store_id` (or the recorded `intent.store_id` if no baseline exists
+       yet), complete missing baseline steps, and publish `fsqlite.json` last.
      - **Conflicting-option refusal:** If requested options conflict with the recorded
        `intent` or an existing baseline’s `fsqlite_meta`, fail closed with
        `IncompatibleStoreOptionsError` (or `StoreAlreadyExistsError` for strict
        `init()`), NEVER overwriting or mutating existing baseline files.
-4. **Publish engine baseline via create-only `link()`:**
+4. **Pre-create blob directories and publish engine baseline via create-only `link()`:**
+   - **Pre-create `blobs/` directories (`blobs_mode` in `{"cas", "cache"}`):** Whenever
+     `blobs_mode` is `"cas"` or `"cache"`, pre-create (`0700`) and durably sync parent
+     directories for `<store_dir>/blobs/` (`sync_dir(<store_dir>)`),
+     `<store_dir>/blobs/.trash/` (`sync_dir(blobs/)`), and `<store_dir>/blobs/cas/`
+     (when `blobs_mode == "cas"`) or `<store_dir>/blobs/cache/` (when
+     `blobs_mode == "cache"`) (`sync_dir(blobs/)`) before publishing `fsqlite.json`.
    - **For `wal` stores:** Initialize a temporary database at
      `<store_dir>/data.sqlite.tmp.<uuid>` (`0600`) with
-     `PRAGMA application_id = 1179865420;`, `fsqlite_meta`, `fsqlite_revision`
+     `PRAGMA application_id = 1179865420;`, `fsqlite_meta` (carrying the adopted or
+     freshly generated `store_id`), `fsqlite_revision`
      (`id = 1, epoch = <uuidv4>, revision = 0`), and `fsqlite_blob_refs` (when
      `blobs_mode == "cas"`). Close SQLite cleanly (no orphan sidecars), execute
      `sync_file`, and publish via **create-only
@@ -319,21 +356,51 @@ modifying any shared payload path (`data.sqlite`, `commits/`, `snapshots/`, `lea
      by `unlink` of the temp file and `sync_dir(<store_dir>)`. Implementations MUST NOT
      use `rename()` to publish `data.sqlite` so a racing loser can NEVER overwrite a
      winner’s live database.
-     On `EEXIST`, unlink the temp file and reconcile without touching the existing
-     `data.sqlite`.
+     - **On `EEXIST`:** Unlink `<store_dir>/data.sqlite.tmp.<uuid>` without touching the
+       existing `data.sqlite`. Re-check `fsqlite.json` (if present, release
+       `locks/init.lock/` cleanly and apply Step 1). Otherwise inspect existing
+       `data.sqlite`’s header and `fsqlite_meta`: on compatible `open_or_create()`
+       resume (`format == "f2.0"`, matching `engine == "wal"`, `blobs_mode`, and
+       `app_id`), adopt `data.sqlite`’s `fsqlite_meta.store_id` for Step 5 so
+       `fsqlite.json.store_id` matches it exactly; otherwise (strict `init()`,
+       conflicting options, or invalid/unreadable baseline), release `locks/init.lock/`
+       cleanly and fail closed (`StoreAlreadyExistsError`,
+       `IncompatibleStoreOptionsError`, or `corrupt`/`IoError`).
    - **For `snapshot` stores:** Create `commits/`, `snapshots/`, and `leases/` (`0700`)
      with `sync_dir(<store_dir>)`. Build the initial generation-1 database locally (with
-     `PRAGMA application_id = 1179865420;`, `fsqlite_meta`, and `fsqlite_blob_refs` when
-     `blobs_mode == "cas"`), transfer and `sync_file` to
-     `snapshots/000000000001-<attempt_id>.sqlite` + `sync_dir(snapshots/)`, write and
-     `sync_file` `commits/.tmp-<attempt_id>.json` (`parent_snapshot: null`), and publish
-     via create-only `link` to `commits/000000000001.json` + `sync_dir(commits/)`.
-5. **Publish `fsqlite.json` strictly LAST:** Write serialized `fsqlite.json` to
+     `PRAGMA application_id = 1179865420;`, `fsqlite_meta` carrying the adopted or
+     freshly generated `store_id`, and `fsqlite_blob_refs` when `blobs_mode == "cas"`),
+     transfer and `sync_file` to `snapshots/000000000001-<attempt_id>.sqlite` +
+     `sync_dir(snapshots/)`, write and `sync_file` `commits/.tmp-<attempt_id>.json`
+     (`parent_snapshot: null`), and publish via create-only
+     `link("commits/.tmp-<attempt_id>.json", "commits/000000000001.json")`. On `link()`
+     success, execute `sync_dir(commits/)` and unlink `commits/.tmp-<attempt_id>.json`.
+     - **On `EEXIST` for `commits/000000000001.json`:** Unlink ONLY this attempt’s own
+       `commits/.tmp-<attempt_id>.json` and `snapshots/000000000001-<attempt_id>.sqlite`
+       (NEVER touching the existing `commits/000000000001.json` or its referenced
+       snapshot). Re-check `fsqlite.json` (if present, release `locks/init.lock/` cleanly
+       and apply Step 1). Otherwise strictly parse the existing
+       `commits/000000000001.json` and inspect its referenced snapshot’s header and
+       `fsqlite_meta`: on compatible `open_or_create()` resume (`format == "f2.0"`,
+       matching `engine == "snapshot"`, `blobs_mode`, `app_id`, and
+       `manifest.store_id == fsqlite_meta.store_id`), adopt that surviving baseline’s
+       `fsqlite_meta.store_id` for Step 5; otherwise (strict `init()`, conflicting
+       options, or invalid/unreadable baseline), release `locks/init.lock/` cleanly and
+       fail closed (`StoreAlreadyExistsError`, `IncompatibleStoreOptionsError`, or
+       `corrupt`/`IoError`).
+5. **Publish `fsqlite.json` strictly LAST:** Write serialized `fsqlite.json` (whose
+   `store_id` MUST equal the published or adopted baseline’s `fsqlite_meta.store_id`) to
    `<store_dir>/fsqlite.json.tmp.<uuid>` (`0600`), execute `sync_file` and close, call
    create-only `link("<store_dir>/fsqlite.json.tmp.<uuid>", "<store_dir>/fsqlite.json")`
-   (NEVER `rename()`), unlink the temp file regardless of outcome, and on `link()`
-   success execute `sync_dir(<store_dir>)`. Only after `fsqlite.json` is durably linked,
-   release `locks/init.lock/`.
+   (NEVER `rename()`), and unlink the temp file regardless of outcome:
+   - **On `link()` success:** Execute `sync_dir(<store_dir>)`, then release
+     `locks/init.lock/` cleanly.
+   - **On `EEXIST`:** Release `locks/init.lock/` cleanly without modifying the existing
+     `fsqlite.json`, then apply Step 1 (`StoreAlreadyExistsError` for strict `init()`;
+     open existing store on matching options or raise `IncompatibleStoreOptionsError` on
+     conflicting options for `open_or_create()`).
+   - **On any other error:** Release `locks/init.lock/` cleanly (if still held by this
+     token) and propagate the error without deleting any published baseline.
 
 ## Store Recognition, Deep Verification, and Error Taxonomy
 
@@ -344,7 +411,7 @@ deep cryptographic and B-tree verification (`depth: "deep"`), and MUST report `d
 and explicit verification flags in all structured results so unchecked data is NEVER
 presented as verified.
 
-#### Fast Structural Recognition (`recognize()`, `open()`, `info`; `depth: "structural"`)
+#### Fast Structural Recognition (`recognize()`, `open()`, `info`, `doctor`; `depth: "structural"`)
 
 Structural recognition performs `O(1)` metadata checks whose bytes read do NOT scale
 linearly with database or snapshot size.
@@ -380,13 +447,32 @@ exact sequence:
        registry, structural checks MUST reuse that open connection (never opening and
        closing a separate raw file descriptor or second SQLite library connection on the
        same inode).
+     - **Pre-SQLite mount-locality and SQLite version gates:** Whenever no
+       already-admitted in-process registry connection exists, `recognize()`, `open()`,
+       `validate()`, `info`, and `doctor` MUST evaluate mount locality (`local_locks`,
+       plus `persistent` when `durability == "authoritative"`) AND linked SQLite
+       `>= 3.51.3` (unless an explicitly attested vendor backport was opted into) BEFORE
+       opening `data.sqlite` in SQLite.
+       If `local_locks == false` (or `durability ==
+       "authoritative"` with `persistent == false`) OR linked SQLite `< 3.51.3`,
+       implementations MUST NEVER open `data.sqlite` in SQLite or create `-wal`/`-shm`
+       sidecars:
+       - `open()`, `validate()`, and admission-gated `recognize()` MUST fail closed
+         immediately with `NonLocalMountError` or `UnsupportedSqliteVersionError`
+         (`exit 1`).
+       - Diagnostic `info` and `doctor` MUST report the mount-locality or SQLite-version
+         violation explicitly using strictly read-only descriptor and 100-byte SQLite
+         header inspection (`O_NOFOLLOW`) WITHOUT opening live WAL in SQLite.
      - Verify the 100-byte SQLite header (magic `"SQLite format 3\0"`, big-endian
-       `application_id == 1179865420` at bytes `68..72`, valid page size), and verify
-       `fsqlite_meta` (`format == "f2.0"`, `store_id == descriptor.store_id`,
-       `engine == "wal"`, `blobs_mode == descriptor.blobs_mode`) and `fsqlite_revision`
-       row `id = 1`. Any mismatch or SQLite format error (`SQLITE_CORRUPT`,
-       `SQLITE_NOTADB`) -> `corrupt`.
+       `application_id == 1179865420` at bytes `68..72`, valid page size), and (once the
+       mount and SQLite version gates pass) verify `fsqlite_meta` (`format == "f2.0"`,
+       `store_id == descriptor.store_id`, `engine == "wal"`,
+       `blobs_mode == descriptor.blobs_mode`) and `fsqlite_revision` row `id = 1`. Any
+       mismatch or SQLite format error (`SQLITE_CORRUPT`, `SQLITE_NOTADB`) -> `corrupt`.
    - **For `engine == "snapshot"`:**
+     - `recognize()` and `info` MUST remain **strictly read-only**: they MUST NOT create
+       files in `leases/`, clock probe files in `locks/`, or any other files inside
+       `<store_dir>`.
      - If `commits/` or `snapshots/` is missing -> `corrupt`.
      - Resolve head generation `H` (including probing `commits/000000000001.json` if
        `readdir` is empty, and forward `H + 1` probing).
@@ -398,16 +484,28 @@ exact sequence:
        `"SQLite format 3\0"`, `application_id == 1179865420`, big-endian `user_version`
        at bytes `60..64` equal to `manifest.schema_version`), and verify `fsqlite_meta`
        matches `fsqlite.json`. Do NOT read the entire snapshot file to hash SHA-256 or
-       run full B-tree `quick_check`. Any violation -> `corrupt`.
+       run full B-tree `quick_check`.
+     - **Strictly read-only retry on superseded `ENOENT`:** Because `recognize()` and
+       `info` do not hold reader leases, if `snapshots/<snapshot>` returns `ENOENT`
+       because concurrent GC collected superseded generation `H`, re-resolve head `H'`:
+       if `H' > H`, retry structural inspection against `H'` up to a bounded retry limit
+       without reporting `corrupt`. Classify as `corrupt` (`exit 3`) ONLY if
+       `snapshots/<snapshot>` is still missing while `H` remains current head, or if any
+       manifest, size, header, or `fsqlite_meta` check fails.
      - Concurrent `.tmp-*` staging files alongside a valid head `H` are normal live
        activity and classify as `healthy`.
 4. If all structural checks pass -> **`healthy` (`exit 0`)**, reporting
-   `"depth": "structural"`, `"verified_checksums": false`,
-   `"verified_sqlite_integrity": false`, and `"foreign_key_violations": null`.
+   `"depth": "structural"` and `"checks": {"verified_checksums": false,
+   "verified_sqlite_integrity": false, "foreign_key_violations": null}`.
 
-#### Deep Verification (`validate(deep=True)`; `depth: "deep"`)
+#### Deep Verification (`validate(deep=True)` / CLI `validate [--deep] [--blobs]`; `depth: "deep"`)
 
-Deep verification executes all structural checks above PLUS full data-integrity checks:
+CLI invocation is `fsqlite validate <dir> [--deep] [--blobs]`: by default
+(`validate(deep=False)`), `validate` runs Fast Structural Recognition
+(`depth: "structural"`); `--deep` (`validate(deep=True)`) executes all structural checks
+above PLUS full data-integrity checks (`depth: "deep"`); `--blobs` additionally
+validates `fsqlite_blob_refs` and verifies every referenced
+`blobs/cas/<h[0:2]>/<sha256>` file when `blobs_mode == "cas"`.
 
 1. **Cryptographic checksum verification (`snapshot` and optional `--blobs`):** Stream
    the complete head snapshot file (and any retained/protected snapshots in
@@ -415,22 +513,24 @@ Deep verification executes all structural checks above PLUS full data-integrity 
    Retired, unpinned generations `K < H` whose `snapshots/<K>-*.sqlite` payloads were
    reclaimed by GC while keeping their gap-free `commits/<K>.json` receipts are normal
    post-GC history and MUST NOT be classified as `corrupt`. When `blobs_mode == "cas"`
-   and `--blobs` is enabled, verify every referenced blob in
-   `blobs/cas/<h[0:2]>/<sha256>` exists and hashes to its filename.
-   Any byte mismatch or missing required payload -> `corrupt` (`exit 3`).
+   and `--blobs` is enabled, verify `fsqlite_blob_refs` and confirm every referenced
+   blob in `blobs/cas/<h[0:2]>/<sha256>` exists (`O_NOFOLLOW`, regular file) and hashes
+   to its filename. Any byte mismatch or missing required payload -> `corrupt`
+   (`exit 3`).
 2. **SQLite structural integrity (`PRAGMA quick_check`):** Execute `PRAGMA quick_check;`
    on the target database (`data.sqlite` for `wal`, head snapshot for `snapshot`). It
    MUST return a single row `"ok"`; any error or non-`"ok"` diagnostic -> `corrupt`
    (`exit 3`).
 3. **Distinct foreign-key reporting (`PRAGMA foreign_key_check`):** Execute
    `PRAGMA foreign_key_check;` and report the count (and rows when requested) in the
-   distinct `"foreign_key_violations"` field.
+   distinct `"checks.foreign_key_violations"` field.
    Caller-schema foreign-key violations MUST NEVER be misclassified as storage or file
    `corrupt` (`exit 3`) when SQLite B-tree integrity, headers, `fsqlite_meta`, and
    checksums are valid.
-4. Report `"depth": "deep"`, `"verified_checksums": true` (for `snapshot`, or `null`
-   when `wal` has no external file manifest hash), `"verified_sqlite_integrity": true`,
-   and `"foreign_key_violations": <count>`.
+4. Report `"depth": "deep"` and, inside the `"checks"` object,
+   `"verified_checksums": true` (for `snapshot`, or when `--blobs` verifies `CasBlobs`;
+   `null` when `wal` has no external file manifest hash and `--blobs` is not enabled),
+   `"verified_sqlite_integrity": true`, and `"foreign_key_violations": <count>`.
 
 ### Normative State and Exit-Code Table
 
@@ -478,12 +578,15 @@ error codes and CLI exit-code mappings:
 | `CommitOutcomeUnknownError` | `COMMIT_OUTCOME_UNKNOWN` | `1` | Indeterminate snapshot CAS commit outcome (post-link `sync_dir` failure or unreadable/ambiguous `EEXIST` target); MUST include `attempt_id` and `version` in `details` |
 | `GuestReadRequiresExportError` | `GUEST_READ_REQUIRES_EXPORT` | `1` | `read_only_guest()` on a live `wal` store in a strictly read-only directory where coordinated SQLite reads are unavailable |
 | `LockTimeoutError` | `LOCK_TIMEOUT` | `1` | Advisory `DirLock` acquisition or SQLite `BEGIN IMMEDIATE` acquisition exceeded caller deadline |
+| `HandleOwnershipError` | `HANDLE_OWNERSHIP_VIOLATION` | `1` | Post-`fork()` inherited handle invocation (`current_pid != creator_pid`) or cross-thread/concurrent access to a connection owned by an active callback |
 | `IoError` | `IO_ERROR` | `1` | OS permission/hardware/filesystem error (`EACCES`, `EPERM`, `EIO`, `ENOSPC`, `EOPNOTSUPP` on required `link(2)`, invalid CLI arguments) |
 
 ### CLI `--json` Output Schema and Golden Normalization Rules
 
-CLI commands emitting `--json` (`info`, `validate`, `init`, `compact`, `gc`, `seal`)
-MUST emit a single UTF-8 JSON object to stdout matching this envelope:
+CLI commands emitting `--json` (`info`, `validate`, `stats`, `doctor`, `fsinspect`,
+`compact`, `gc`, `seal`) MUST emit a single UTF-8 JSON object to stdout matching this
+envelope (with `verified_checksums`, `verified_sqlite_integrity`, and
+`foreign_key_violations` nested inside the `"checks"` object):
 
 ```json
 {
@@ -574,11 +677,11 @@ On Apple/Darwin platforms, Python and Rust implementations MUST implement this e
 fallback ladder for BOTH `sync_file(fd)` and `sync_dir(dir_fd)`:
 
 1. Attempt `fcntl(fd, F_FULLFSYNC)` (constant `51` on Darwin).
-2. Fall back ONLY when `errno` is `ENOTSUP`, `EINVAL`, or `EOPNOTSUPP` (as occurs on
-   certain virtual, external, or network filesystems): attempt
+2. Fall back ONLY when `errno` is `ENOTSUP`, `EOPNOTSUPP`, `EINVAL`, or `ENOTTY` (as
+   occurs on certain virtual, external, or network filesystems): attempt
    `fcntl(fd, F_BARRIERFSYNC)` (constant `85` on Darwin).
-3. If `F_BARRIERFSYNC` also fails with `ENOTSUP`, `EINVAL`, or `EOPNOTSUPP`, fall back
-   to `fsync(2)`.
+3. If `F_BARRIERFSYNC` also fails with `ENOTSUP`, `EOPNOTSUPP`, `EINVAL`, or `ENOTTY`,
+   fall back to `fsync(2)`.
 4. Any other error (`EIO`, `ENOSPC`, `EBADF`, `EACCES`, `EROFS`) MUST propagate
    immediately as `IoError` and MUST NOT be masked or retried with a weaker barrier.
 
@@ -599,19 +702,20 @@ On Linux and other POSIX platforms, `sync_file(fd)` and `sync_dir(dir_fd)` MUST 
 
 ## Mount Locality, Persistence Separation, and Cache Relocation
 
-Every store open or initialization MUST classify the target mount BEFORE opening SQLite
-or publishing files.
+Every store open, initialization, recognition, validation, `info`, or `doctor` operation
+MUST classify the target mount BEFORE opening SQLite or publishing files.
 Mount classification produces two independent booleans:
 
 - **`local_locks: bool`:** Whether local kernel byte-range locks and shared-memory WAL
   (`-shm`) operate safely on one kernel (`true` for local kernel filesystems such as
-  `ext4`, `xfs`, `btrfs`, `apfs`, `hfs`, `zfs`, `tmpfs`, `ramfs`; `false` for `nfs`,
+  `ext4`, `xfs`, `btrfs`, `apfs`, `hfs`, `zfs`, `tmpfs`, `ramfs`, and Linux `overlay`
+  ONLY when its backing filesystem is explicitly verified local; `false` for `nfs`,
   `nfs4`, `smbfs`, `cifs`, `afpfs`, `webdav`, `fuse`, `fuseblk`, `macfuse`, `osxfuse`,
-  `fusefs`, `virtiofs`, `9p`, `sshfs`, `autofs`, and `unknown`).
+  `fusefs`, `virtiofs`, `9p`, `sshfs`, `autofs`, unverified `overlay`, and `unknown`).
 - **`persistent: bool`:** Whether synced data survives host reboot (`true` for
   disk-backed local filesystems and persistent network filesystems such as `nfs`/`nfs4`;
   `false` for memory-backed volatile filesystems such as `tmpfs`, `ramfs`, `devtmpfs`,
-  and `unknown`).
+  unverified `overlay`, and `unknown`).
 
 ### OS-Specific Mount Resolution
 
@@ -624,12 +728,17 @@ Resolve the store path (or nearest existing ancestor) via `realpath`:
      when available), matching the returned `mount_id` directly to field 1 of
      `/proc/self/mountinfo`, OR
   2. Reconstructing the visible mount tree from `(mount_id, parent_id, mount_point)` in
-     `/proc/self/mountinfo` (unescaping octal mount-point escapes and applying `>=`
-     over-mount shadowing per parent node) and walking path components downward from the
-     root mount through visible child mounts only.
-     Classify the filesystem type after `" - "`; if resolution is uncertain or the
-     fstype is unrecognized, fail closed as `unknown`
-     (`local_locks=false, persistent=false`).
+     `/proc/self/mountinfo` (unescaping octal mount-point escapes) and walking path
+     components downward from the root mount through visible child mounts only.
+     Because Linux records an over-mount at the same mount point with `parent_id` equal
+     to the shadowed mount’s `mount_id` (not the grandparent’s), at every mount node the
+     traversal MUST first follow same-mount-point child over-mounts (advancing
+     repeatedly to the topmost stacked mount, which shadows deeper submounts attached to
+     the shadowed mount) BEFORE inspecting child mounts at deeper path components.
+     (Option 1 via `statx(STATX_MNT_ID)` avoids manual over-mount reconstruction on
+     Linux 5.8+.) Classify the filesystem type after `" - "`; if resolution is uncertain
+     or the fstype is unrecognized (including unverified `overlay`), fail closed as
+     `unknown` (`local_locks=false, persistent=false`).
 - **macOS:**
   - Python and Rust MUST call native `statfs(2)` on the resolved ancestor (zero
     subprocess forks, zero writes, zero `flock` probes).
@@ -646,24 +755,31 @@ Resolve the store path (or nearest existing ancestor) via `realpath`:
 
 | Mount Class | `local_locks` | `persistent` | `wal` + `authoritative` | `wal` + `cache` | `snapshot` + `authoritative` | `snapshot` + `cache` |
 | --- | --- | --- | --- | --- | --- | --- |
-| Local disk (`ext4`, `apfs`, `xfs`, etc.) | `true` | `true` | Allowed | Allowed | Allowed | Allowed |
+| Local disk (`ext4`, `apfs`, `xfs`, verified local-backed `overlay`, etc.) | `true` | `true` | Allowed | Allowed | Allowed | Allowed |
 | Volatile local (`tmpfs`, `ramfs`) | `true` | `false` | Refused (`NonLocalMountError`) | Allowed | Refused (`NonLocalMountError`) | Allowed |
 | Persistent shared (`nfs4`, etc.) | `false` | `true` | Refused (`NonLocalMountError`) | Auto-relocate to local root | Allowed on qualified coherence profile | Allowed on qualified coherence profile |
-| Unknown / unverified FUSE / uncertain | `false` | `false` | Refused (`NonLocalMountError`) | Auto-relocate to local root | Refused (`NonLocalMountError`) | Refused unless explicitly allowed |
+| Unknown / unverified FUSE / unverified `overlay` / uncertain | `false` | `false` | Refused (`NonLocalMountError`) | Auto-relocate to local root | Refused (`NonLocalMountError`) | Refused unless explicitly allowed |
 
 `tmpfs` and `ramfs` (`local_locks=true, persistent=false`) are permitted ONLY for
 `durability == "cache"` and MUST be refused with `NonLocalMountError` (`exit 1`) for
 `durability == "authoritative"` on BOTH `wal` and `snapshot` engines.
+Linux `overlay` (`overlayfs`) MUST classify as `unknown` and fail closed unless its
+backing upper filesystem is explicitly verified as a local persistent mount.
 
 ### Canonical Cache Relocation and Sharing Scope
 
 When `engine == "wal"` and `durability == "cache"` targets a mount with
 `local_locks == false`:
 
-1. **Canonical relocation hash:** Normalize the requested store path via `realpath` if
-   it exists, otherwise `normpath(abspath(store_dir))` with any trailing slash stripped
+1. **Canonical relocation hash:** Resolve the canonical target path consistently with
+   mount resolution even when `<store_dir>` does not yet exist: convert `<store_dir>` to
+   an absolute path, resolve its nearest existing ancestor via `realpath`, and append
+   the remaining normalized non-existent path segments with any trailing slash stripped
    (except `/`). Compute `reloc_hash = sha256(utf8(canonical_path)).hexdigest()[:32]`
    (32 lowercase hexadecimal characters).
+   Resolving the nearest existing ancestor guarantees symlinked parents (such as
+   `/var/...` vs. `/private/var/...` on macOS or a symlinked `$HOME`) yield identical
+   hashes before and after directory creation.
 2. **Candidate local root fallback order:** Evaluate candidates in exact priority order,
    selecting the first candidate residing on a verified `local_locks == true` mount:
    1. `FSQLITE_LOCAL_CACHE_ROOT` (optional explicit shared local root directory; allows
@@ -700,16 +816,20 @@ When `engine == "wal"` and `durability == "cache"` targets a mount with
 
 ### SQLite Version Requirement (`>= 3.51.3`)
 
-Before admitting a concurrent `wal` store (`init()` or `open()`), implementations MUST
-inspect the actual SQLite library version linked into the running language binding (for
-example, Python’s `sqlite3.sqlite_version_info`, Node.js’s linked SQLite version, or
-Rust’s linked `libsqlite3` version; not merely the language runtime version):
+Before admitting or opening a `wal` store in SQLite (`init()`, `open()`, `recognize()`,
+`validate()`, `info`, or `doctor`), implementations MUST inspect the actual SQLite
+library version linked into the running language binding (for example, Python’s
+`sqlite3.sqlite_version_info`, Node.js’s linked SQLite version, or Rust’s linked
+`libsqlite3` version; not merely the language runtime version):
 
 - Concurrent `wal` admission REQUIRES linked SQLite `>= 3.51.3` (which contains the
   upstream WAL-reset race fix) OR an explicitly attested vendor backport opted into by
   the caller.
-- On older SQLite versions (`< 3.51.3`) without an attested backport, `wal` admission
-  MUST fail closed immediately with **`UnsupportedSqliteVersionError`** (`exit 1`).
+- On older SQLite versions (`< 3.51.3`) without an attested backport, `init()`,
+  `open()`, and `validate()` MUST fail closed immediately with
+  **`UnsupportedSqliteVersionError`** (`exit 1`) without opening `data.sqlite` in
+  SQLite; diagnostic `info` and `doctor` MUST report the SQLite version violation using
+  header-only inspection without opening live WAL.
 
 ### PRAGMA Profile and Soft WAL Bounds
 
@@ -779,13 +899,16 @@ backpressure.
   MUST NEVER retry `SQLITE_LOCKED` or `NewerSchemaError`.
 - **Whole-callback thread ownership:** While a read or write callback is executing on a
   connection, that connection MUST be exclusively owned by the invoking thread/task for
-  the entire callback duration including `COMMIT` or `ROLLBACK`.
+  the entire callback duration including `COMMIT` or `ROLLBACK`. Any cross-thread or
+  concurrent access attempt to a connection owned by an active callback MUST fail closed
+  immediately with **`HandleOwnershipError`** (`HANDLE_OWNERSHIP_VIOLATION`, `exit 1`).
 - **Post-`fork()` handle rejection:** Every store handle MUST record its creator PID
   (`os.getpid()` / `getpid(2)`) at creation and verify `current_pid == creator_pid`
   before every operation.
   If a child process inherits an open handle across `fork()`, every method MUST fail
-  closed immediately without touching the inherited SQLite connection or closing its
-  file descriptors.
+  closed immediately with **`HandleOwnershipError`** (`HANDLE_OWNERSHIP_VIOLATION`,
+  `exit 1`) without touching the inherited SQLite connection or closing its file
+  descriptors.
 
 ### Per-Process Connection Guard and `fcntl` Close-Drops-Lock Hazard
 
@@ -824,7 +947,8 @@ CREATE TABLE IF NOT EXISTS fsqlite_revision (
 - Write transactions explicitly opting out (`bump_revision=False`) for high-churn
   operational tables MAY skip incrementing `revision`.
 - `epoch` MUST rotate to a fresh UUIDv4 on any restore, full non-incremental rebuild, or
-  pre-`VACUUM` compaction step.
+  `VACUUM` compaction (rotating BOTH before `VACUUM` for crash safety AND immediately
+  after `VACUUM` to close the concurrent read window).
 - **`cached_projection` invariants:**
   - Any projection cache keyed by `(epoch, revision)` MUST read BOTH the projected
     domain rows AND `(epoch, revision)` from `fsqlite_revision` inside ONE single read
@@ -858,7 +982,8 @@ CREATE TABLE IF NOT EXISTS fsqlite_revision (
     filesystem copy primitives on a live `wal` store.
 - **`compact(vacuum=False)`:**
   1. Acquire advisory `locks/maintenance.lock/` (`DirLock`).
-  2. Execute `PRAGMA optimize;`.
+  2. Execute `PRAGMA optimize;` BEFORE checkpointing (so any `sqlite_stat1` writes
+     produced by `optimize` are checkpointed in Step 3).
   3. Execute `PRAGMA wal_checkpoint(TRUNCATE);` and inspect the returned 3-tuple
      `(busy, log, checkpointed)`. Report `(busy, log, checkpointed)` and
      `"checkpoint_complete": (busy == 0 and checkpointed == log)` explicitly in the
@@ -867,14 +992,20 @@ CREATE TABLE IF NOT EXISTS fsqlite_revision (
   4. When `vacuum=True`:
      - **Crash-safe pre-`VACUUM` invalidation:** Inside a committed `BEGIN IMMEDIATE`
        transaction BEFORE executing `VACUUM`, rotate `fsqlite_revision.epoch` to a fresh
-       UUIDv4 and increment `revision`. Even if the process crashes during or
+       UUIDv4 (`E_pre`) and increment `revision`. Even if the process crashes during or
        immediately after `VACUUM` before any post-vacuum write, every surviving cache
-       observes the rotated `epoch` and invalidates safely.
+       observes `E_pre` and invalidates safely.
      - Execute `VACUUM;`.
+     - **Post-`VACUUM` window-closing invalidation:** Immediately after `VACUUM`
+       completes, inside a committed `BEGIN IMMEDIATE` transaction, rotate
+       `fsqlite_revision.epoch` a second time to a fresh UUIDv4 (`E_post`) and increment
+       `revision`. Because SQLite cannot execute `VACUUM` inside a transaction, this
+       second rotation invalidates any concurrent reader that cached pre-`VACUUM` state
+       under `E_pre` during the window between `E_pre` commit and `VACUUM`.
      - Execute a **second `PRAGMA wal_checkpoint(TRUNCATE);`** (reclaiming the WAL
-       frames generated by `VACUUM` itself), inspect its `(busy, log, checkpointed)`
-       tuple, and report post-compaction `db_bytes`, `wal_bytes`, and
-       `checkpoint_complete`.
+       frames generated by `VACUUM` and the post-`VACUUM` revision commit), inspect its
+       `(busy, log, checkpointed)` tuple, and report post-compaction `db_bytes`,
+       `wal_bytes`, and `checkpoint_complete`.
   5. Release `locks/maintenance.lock/`. Fail closed on any error without deleting live
      data.
 - **`seal(dest)`:**
@@ -1066,16 +1197,19 @@ A mutating `snapshot` transaction MUST execute these steps in exact order:
 
 ### Reader Leases, Pin-Then-Revalidate, and Retirement-Based GC
 
-#### Filesystem Clock (`fs_now`)
+#### Filesystem Clock (`fs_now` / `fs_now_ms`)
 
 Every grace-period and cross-host lease/lock expiry check (performed by writers, lock
 contenders, and GC) MUST use the **store filesystem’s own clock (`fs_now`)** rather than
 local host wall clocks (eliminating cross-host clock skew).
-Implementations obtain `fs_now` by creating a small unique 0-byte probe file inside
-`<store_dir>/locks/.clock-<uuid>` (`0600`), reading its `fstat(fd).st_mtime`, closing
-it, and unlinking it immediately.
-Read-only inspection commands (`recognize()`, `info`, `validate()`) MUST NOT create
-clock probe files.
+Implementations obtain `fs_now` (in seconds) and `fs_now_ms` (in integer milliseconds:
+`st_mtime_ns // 1_000_000`, or `int(st_mtime * 1000)` where sub-second precision is
+unavailable) by creating a small unique 0-byte probe file inside
+`<store_dir>/locks/.clock-<uuid>` (`0600`), reading its `fstat(fd)` modification
+timestamp, closing it, and unlinking it immediately.
+Similarly, `mtime_ms(path)` denotes `stat(path).st_mtime` converted to milliseconds
+(`st_mtime_ns // 1_000_000`, or `int(st_mtime * 1000)`). Read-only inspection commands
+(`recognize()`, `info`, `validate()`) MUST NOT create clock probe files.
 
 #### Reader Lease Schema (`leases/<uuid>.json`)
 
@@ -1096,51 +1230,87 @@ strict JSON with no unknown keys):
 #### Mandatory Pin-Then-Revalidate Protocol
 
 Every reader (`read()`, `read_latest()`, writer base copy, `seal()`, and `CasBlobs`
-reader) MUST pin BEFORE opening and revalidate AFTER pinning:
+reader) MUST pin BEFORE opening and revalidate post-pin retirement status AFTER pinning:
 
 1. Resolve candidate head `K` and parse `commits/<K>.json`.
 2. Publish `leases/<lease_uuid>.json` pinning `version = K` (syncing file and
    `leases/`).
-3. **Revalidate:** Verify `commits/<K>.json` still resolves to `snapshots/<snap>` and
-   open `snapshots/<snap>` with `O_NOFOLLOW` (SQLite `mode=ro&immutable=1` is safe for
-   committed snapshot files because published snapshots are strictly immutable).
-4. **Retry superseded selection on `ENOENT`:** If `snapshots/<snap>` returns `ENOENT`
-   because `K` was superseded and collected just before the lease landed, do NOT report
-   `corrupt`. Unlink the lease, re-resolve head `H' > K`, and retry up to a bounded
-   attempt limit. Report `corrupt` ONLY if the current head `H` itself is missing its
-   snapshot or fails validation.
-5. Refresh lease `mtime` (`utimensat(..., UTIME_NOW)`) and `heartbeat_at` well below
-   `ttl_ms / 2` for long-lived operations; unlink `leases/<lease_uuid>.json` on close.
+3. **Revalidate post-pin retirement status and open:** Immediately AFTER syncing
+   `leases/<lease_uuid>.json`, verify that `K` could NOT already have been marked
+   collectible by an in-flight GC scan before the lease became visible:
+   - Check `stat("commits/<12-digit-(K+1)>.json") == ENOENT` (proving `K` was still head
+     strictly after the lease landed, so retirement has not started), OR
+   - If `commits/<12-digit-(K+1)>.json` exists (bounded non-head read under continuous
+     writes), obtain `fs_now_ms` and verify
+     `(fs_now_ms - mtime_ms("commits/<12-digit-(K+1)>.json")) < grace_ms - safety_margin`
+     (equivalently
+     `(fs_now - stat("commits/<12-digit-(K+1)>.json").st_mtime) * 1000 < grace_ms - safety_margin`;
+     RECOMMENDED default `safety_margin = 10_000` ms when `grace_ms = 60_000` ms).
+   - Once post-pin retirement safety holds, verify `commits/<K>.json` still resolves to
+     `snapshots/<snap>` and open `snapshots/<snap>` with `O_NOFOLLOW` (SQLite
+     `mode=ro&immutable=1` is safe for committed snapshot files because published
+     snapshots are strictly immutable).
+4. **Retry retired-past-margin or superseded `ENOENT` selection:** If `K` is already
+   retired past the safe margin
+   (`(fs_now_ms - mtime_ms("commits/<12-digit-(K+1)>.json")) >= grace_ms - safety_margin`)
+   OR `snapshots/<snap>` returns `ENOENT` because `K` was superseded and collected just
+   before the lease landed, do NOT report `corrupt` and do NOT read `snapshots/<snap>`.
+   Unlink `leases/<lease_uuid>.json`, re-resolve head `H' > K`, and retry up to a
+   bounded attempt limit.
+   Report `corrupt` ONLY if the current head `H` itself is missing its snapshot or fails
+   validation.
+5. Refresh lease `mtime` (`utimensat(..., UTIME_NOW)`) and `heartbeat_at` strictly below
+   `ttl_ms / 2` (`refresh_interval < ttl_ms / 2`) for long-lived operations; unlink
+   `leases/<lease_uuid>.json` on close.
+
+**Explicit protocol lifetime assumptions:** Pin-Then-Revalidate safety against in-flight
+cross-host GC relies on two explicit timing bounds that deployment configurations and GC
+implementations MUST maintain:
+`mount_dir_cache_ttl + max_gc_scan_to_rename < safety_margin < grace_ms`, and lease
+refresh interval `< ttl_ms / 2`.
 
 #### Retirement-Based Grace and Quiescent Orphan GC
 
-**Protected snapshot set (`list_protected_snapshots()`):** Garbage collection computes
-the union of committed generations whose `snapshots/<K>-<attempt_id>.sqlite` payloads
-MUST be retained:
+**Protected snapshot set (`list_protected_snapshots()`):** Garbage collection records
+`scan_start_ms` before scanning `leases/` and computes the union of committed
+generations whose `snapshots/<K>-<attempt_id>.sqlite` payloads MUST be retained:
 
 1. Current head generation `H` (unconditional).
 2. The `retain` most recent committed generations (`max(1, H - retain + 1) .. H`, where
    `retain >= 1`, default `retain = 2`).
 3. Every generation `version` referenced by any lease in `leases/*.json` whose
-   filesystem age `fs_now - stat(lease_file).st_mtime <= ttl_ms`. **Fail-closed rule:**
-   If any non-temp file in `leases/` cannot be read or parsed (other than `ENOENT` from
+   filesystem age `(fs_now_ms - mtime_ms(lease_file)) <= ttl_ms` (equivalently
+   `(fs_now - stat(lease_file).st_mtime) * 1000 <= ttl_ms`). **Fail-closed rule:** If
+   any non-temp file in `leases/` cannot be read or parsed (other than `ENOENT` from
    concurrent release), GC MUST fail closed and abort with zero deletions.
 4. **Retirement-based grace window:** Every retired generation `K < H` whose superseding
    manifest `commits/<12-digit-(K+1)>.json` has
-   `fs_now - stat("commits/<12-digit-(K+1)>.json").st_mtime < grace_ms` (default
-   `grace_ms = 60_000`). Retirement time is measured strictly from the superseding
-   manifest `commits/<K+1>.json` `st_mtime`, NEVER from the creation `mtime` of
-   `snapshots/<K>-*.sqlite`.
+   `(fs_now_ms - mtime_ms("commits/<12-digit-(K+1)>.json")) < grace_ms` (equivalently
+   `(fs_now - stat("commits/<12-digit-(K+1)>.json").st_mtime) * 1000 < grace_ms`;
+   default `grace_ms = 60_000`). Retirement time is measured strictly from the
+   superseding manifest `commits/<K+1>.json` `st_mtime`, NEVER from the creation `mtime`
+   of `snapshots/<K>-*.sqlite`.
 
 **GC deletion rules:**
 
 - Acquire advisory `locks/gc.lock/` (`DirLock`).
+- **Scan-to-rename safety bound:** Before renaming each unprotected retired
+  `snapshots/<12-digit-K>-<attempt_id>.sqlite` into `snapshots/.trash/`, check the
+  elapsed duration since `leases/` scan start (`scan_start_ms`). If scan-to-rename
+  duration exceeds `safety_margin`, GC MUST abort the batch or re-scan `leases/`
+  (recomputing `list_protected_snapshots()` with a fresh `scan_start_ms`) BEFORE calling
+  `rename()`.
 - For each unprotected retired generation `K < H`: keep `commits/<12-digit-K>.json` as a
   gap-free receipt, move `snapshots/<12-digit-K>-<attempt_id>.sqlite` via `rename` into
   `snapshots/.trash/`, execute `sync_dir(snapshots/)`, unlink from `snapshots/.trash/`,
   and execute `sync_dir(snapshots/.trash/)`.
-- Expired lease files and unreferenced `.tmp-*` staging files strictly older than
-  `grace_ms` (measured against `fs_now`) are moved to `.trash/` and unlinked.
+- Expired lease files (`(fs_now_ms - mtime_ms(lease_file)) > lease.ttl_ms`) and stale
+  unreferenced `.tmp-*` staging files (`commits/.tmp-*.json`, `snapshots/.tmp-*.sqlite`,
+  `inbox/.tmp-*.json`, `locks/.tmp-*/`) strictly older than `grace_ms`
+  (`(fs_now_ms - mtime_ms(path)) > grace_ms`) MUST be directly unlinked (followed by
+  `sync_dir` on their containing directory).
+  Format `f2.0` defines NO top-level `<store_dir>/.trash/` directory; two-phase
+  `.trash/` directories exist ONLY at `snapshots/.trash/` and `blobs/.trash/`.
 - **Final-name orphans (`snapshots/<N>-<attempt_id>.sqlite` without a manifest
   referencing them):** Because a live writer paused between `snapshots/` rename and
   `commits/` `link()` is indistinguishable on disk from an abandoned writer, destructive
@@ -1283,26 +1453,36 @@ strict JSON with no duplicate keys and no unknown fields):
    parse it strictly, and verify `owner.token == <stale_token>` from the filename:
    - **Same-host dead-process proof (instant reclaim):** Applies ONLY when
      `owner.host == local_host`:
-     - If BOTH `owner.boot_id` and `local_boot_id` are non-null AND
-       `owner.boot_id != local_boot_id` -> proven dead (host rebooted).
-     - Else if BOTH `owner.boot_id` and `local_boot_id` are non-null and equal, AND (on
-       Linux) BOTH `owner.pid_namespace` and `local_pid_namespace` are non-null and
-       equal:
+     - **Reboot proof (`local_locks == true` ONLY):** If **`local_locks == true`** AND
+       BOTH `owner.boot_id` and `local_boot_id` are non-null AND
+       `owner.boot_id != local_boot_id` -> proven dead (the sole local host rebooted).
+       On shared or non-local mounts (`local_locks == false`), distinct live hosts,
+       containers, or sandboxes routinely share a generic hostname with distinct kernel
+       `boot_id` values; therefore when `local_locks == false`,
+       `owner.boot_id != local_boot_id` MUST be treated as **inconclusive** (distinct or
+       rebooted host) and MUST require cross-host `fs_now_ms` TTL expiry.
+     - **Same-boot PID proof (valid on both local and shared mounts):** Else if BOTH
+       `owner.boot_id` and `local_boot_id` are non-null and equal
+       (`owner.boot_id == local_boot_id`), AND (on Linux) BOTH `owner.pid_namespace` and
+       `local_pid_namespace` are non-null and equal:
        - Call `kill(owner.pid, 0)`: `ESRCH` -> proven dead.
          Return `0` or **`EPERM`** -> process is **ALIVE** (`EPERM` MUST NEVER be
          treated as dead).
        - If alive AND `owner.pid_start` is non-null AND `local_observed_pid_start` is
          non-null AND `owner.pid_start_unit == local_pid_start_unit` AND
          `owner.pid_start != local_observed_pid_start` -> proven dead (PID recycled).
-     - **Incomparable or `null` identity rule:** Any `null` field, missing/mismatched
+     - **Incomparable or `null` identity rule:** Any `null` field,
+       `owner.boot_id != local_boot_id` when `local_locks == false`, missing/mismatched
        `pid_namespace`, mismatched `pid_start_unit`, or unreadable `/proc/<pid>/stat` is
        inconclusive and MUST NEVER be treated as proof of death; fall back to cross-host
        filesystem-clock expiry.
    - **Cross-host expiry (filesystem clock):** When `owner.host != local_host` or
      same-host proof is inconclusive, treat as stale ONLY when
-     **`fs_now - stat("locks/<name>.lock/owner-<stale_token>.json").st_mtime > owner.ttl_ms`**,
-     where `fs_now` is measured from the store filesystem clock (NEVER local host wall
-     clock minus `heartbeat_at`).
+     **`(fs_now_ms - mtime_ms("locks/<name>.lock/owner-<stale_token>.json")) > owner.ttl_ms`**
+     (equivalently
+     `(fs_now - stat("locks/<name>.lock/owner-<stale_token>.json").st_mtime) * 1000 > owner.ttl_ms`),
+     where `fs_now_ms` is measured from the store filesystem clock (NEVER local host
+     wall clock minus `heartbeat_at`).
 5. **Atomic compare-and-reclaim:** To reclaim a confirmed stale
    `owner-<stale_token>.json`, a contender MUST NOT `rename` or `rm -rf`
    `locks/<name>.lock` by pathname.
@@ -1382,9 +1562,11 @@ CREATE TABLE IF NOT EXISTS fsqlite_blob_refs (
 1. **Stage and hash:** Stream blob bytes to `<store_dir>/blobs/.tmp-<uuid>` (`0600`)
    while computing SHA-256 `H` and exact byte length `L`. Execute `sync_file` on the
    open temp descriptor and close cleanly.
-   Ensure `blobs/` (`0700`), `blobs/cas/` (`0700`), and `blobs/cas/<H[0:2]>/` (`0700`)
-   exist; whenever creating any directory in this chain, execute `sync_dir` on its
-   parent directory (`<store_dir>`, `blobs/`, and `blobs/cas/`).
+   `init()` pre-creates and durably syncs `blobs/`, `blobs/.trash/`, and `blobs/cas/`;
+   writers MUST ensure `blobs/cas/<H[0:2]>/` (`0700`) exists (and recreate any missing
+   directory in the `blobs/` -> `blobs/cas/` -> `blobs/cas/<H[0:2]>/` chain), executing
+   `sync_dir` on its parent directory (`<store_dir>`, `blobs/`, and `blobs/cas/`)
+   whenever creating a directory.
 2. **Publish and establish durability on BOTH link and dedup paths:** Attempt
    `link("blobs/.tmp-<uuid>", "blobs/cas/<H[0:2]>/<H>")`. **RETAIN `blobs/.tmp-<uuid>`
    intact until after Step 3 completes.**
@@ -1404,11 +1586,15 @@ CREATE TABLE IF NOT EXISTS fsqlite_blob_refs (
         any SQLite pointer commits.
 3. **Pointer-Last SQLite commit:** Execute the `wal` or `snapshot` transaction inserting
    the database row referencing `H`.
-   - When operating with optional `wal` online GC enabled (see below), inside Step 3’s
-     `BEGIN IMMEDIATE` transaction before `COMMIT`, verify
-     `lstat("blobs/cas/<H[0:2]>/<H>")` exists; if `ENOENT` (swept before entering
-     `BEGIN IMMEDIATE`), immediately re-link from the retained `blobs/.tmp-<uuid>`,
-     execute `sync_dir("blobs/cas/<H[0:2]>")`, and then commit.
+   - **Unconditional `wal` `BEGIN IMMEDIATE` re-link guard:** On EVERY `wal` store with
+     `blobs_mode == "cas"`, writers MUST unconditionally verify inside Step 3’s
+     `BEGIN IMMEDIATE` transaction BEFORE `COMMIT` that
+     `lstat("blobs/cas/<H[0:2]>/<H>")` exists (regular file, non-symlink); if `ENOENT`
+     (for example, swept by optional online `wal` GC before entering `BEGIN IMMEDIATE`),
+     immediately re-link from the retained `blobs/.tmp-<uuid>`, execute
+     `sync_dir("blobs/cas/<H[0:2]>")`, and then commit.
+     Making this check unconditional for all `wal` `CasBlobs` writes eliminates any
+     unpersisted writer toggle ambiguity.
    - ONLY after Step 3 commits durably (or fails terminally), unlink
      `blobs/.tmp-<uuid>`.
 
@@ -1424,27 +1610,35 @@ CREATE TABLE IF NOT EXISTS fsqlite_blob_refs (
   2. Collect the complete union of non-null SHA-256 hashes referenced by all registered
      `(table_name, column_name)` columns across all protected databases.
   3. Walk `blobs/cas/<xx>/<sha256>` across all 256 hex shards: move any unreferenced
-     blob (and any leftover `.tmp-*`) via `rename` to `blobs/.trash/<sha256>-<uuid>`,
-     execute `sync_dir("blobs/cas/<xx>")`, then unlink from `blobs/.trash/` and execute
-     `sync_dir("blobs/.trash/")`.
+     blob via `rename` to `blobs/.trash/<sha256>-<uuid>`, execute
+     `sync_dir("blobs/cas/<xx>")`, then unlink from `blobs/.trash/` and execute
+     `sync_dir("blobs/.trash/")`. Directly unlink any leftover `blobs/.tmp-*` staging
+     files and execute `sync_dir("blobs/")`.
 - **Optional `wal`-only online mode (`quiescent=False`, opt-in):** Permitted ONLY on
-  `wal` stores when ALL writers follow Step 3’s retained-`.tmp` + `BEGIN IMMEDIATE`
-  re-link verification AND readers participate in active-reader tracking:
+  `wal` stores (`quiescent=True` remains the default for authoritative `CasBlobs` GC).
+  Optional online `wal` GC protects **ONLY blobs opened inside an active SQLite WAL read
+  transaction** (`wal` stores have no reader lease files; hashes copied out of a closed
+  read transaction and opened later are NOT protected by online `wal` GC, and callers
+  requiring post-transaction blob access MUST use `quiescent=True` GC or open blobs
+  before ending the read transaction):
   1. Acquire `locks/gc.lock/` and perform an initial unlocked candidate scan to identify
      potentially unreferenced hashes.
   2. Enter `BEGIN IMMEDIATE` on `data.sqlite`, validate `fsqlite_blob_refs`, re-verify
      inside that serialized write transaction that each candidate hash `<H>` is STILL
-     unreferenced in SQLite and NOT pinned by any active reader lease, and atomically
+     unreferenced in SQLite, and atomically
      `rename("blobs/cas/<xx>/<H>", "blobs/.trash/<H>-<uuid>")` and
      `sync_dir("blobs/cas/<xx>")` BEFORE releasing `BEGIN IMMEDIATE`. (Serializing final
-     eligibility and removal inside `BEGIN IMMEDIATE` closes the dedup-writer race.)
-  3. Defer final `unlink` of `blobs/.trash/<H>-<uuid>` until every WAL reader
-     transaction active prior to the move has closed (for example, proven by a
-     subsequent zero-busy `PRAGMA wal_checkpoint(TRUNCATE)` or active-reader drain).
-     While inside a valid WAL read snapshot, if `blobs/cas/<xx>/<H>` returns `ENOENT`,
-     the reader falls back to opening `blobs/.trash/<H>-*` (`O_NOFOLLOW`, regular file,
-     SHA-256 verified against `H`), protecting readers of older WAL snapshots that had
-     not yet opened `<H>` prior to the move.
+     eligibility and move-to-trash inside `BEGIN IMMEDIATE` against Step 3’s
+     unconditional `BEGIN IMMEDIATE` `lstat`+re-link check closes the concurrent
+     dedup-writer and fresh-publisher races.)
+  3. Defer final `unlink` of `blobs/.trash/<H>-<uuid>` (and `sync_dir("blobs/.trash/")`)
+     until every SQLite WAL read transaction active prior to the move has closed, proven
+     by a subsequent zero-busy `PRAGMA wal_checkpoint(TRUNCATE)` (`busy == 0` and
+     `checkpointed == log`) after the move commits.
+     While inside an active WAL read transaction, if `blobs/cas/<xx>/<H>` returns
+     `ENOENT`, the reader falls back to opening `blobs/.trash/<H>-*` (`O_NOFOLLOW`,
+     regular file, SHA-256 verified against `H`), protecting readers of older WAL
+     snapshots that open `<H>` inside that active read transaction.
 - Online `CasBlobs` GC is NOT permitted on `snapshot` stores in `f2.0` (`quiescent=True`
   is REQUIRED).
 
@@ -1502,17 +1696,17 @@ outputs, error codes, and exit codes:
 | Category | Required Black-Box Verification Vectors and Schedules |
 | --- | --- |
 | **1. Strict JSON, recognition, and error taxonomy** | Shared raw-byte fixtures for duplicate object keys (`{"format":"f3.0","format":"f2.0"}`), non-integer `app_id` encodings (`"1179865420"`, `1179865420.0`, `1.17986542e9`), unknown fields in `f2.0`, UTF-8 BOM, symlink/`>64 KiB` `fsqlite.json` (`invalid`, `4`), unknown `format` (`unsupported`, `4`), symlinked `<dir>` resolved via `stat(<dir>)`, orphaned baseline (`data.sqlite`, `commits/000000000001.json`) without `fsqlite.json` (`in-flight`, `2`), present `fsqlite.json` with missing baseline (`corrupt`, `3`), and golden normalization of UUIDs, timestamps, paths, and every error code in the Error Taxonomy. |
-| **2. Structural vs. deep verification** | Verify `recognize()` / `open()` / `info` report `depth: "structural"`, `verified_checksums: false`, `verified_sqlite_integrity: false`, reuse the in-process `(st_dev, st_ino)` connection, and keep bytes read `O(1)` as store size scales (for example, 1 MiB vs. 100 MiB). Verify `validate(deep=True)` reports `depth: "deep"`, checks full SHA-256 and `PRAGMA quick_check`, and surfaces caller `PRAGMA foreign_key_check` rows distinctly without misclassifying them as `corrupt`. |
-| **3. OS error propagation (`EACCES`) and Apple durability** | Mode-`000` `fsqlite.json` and unreadable directory MUST return `IoError` (`exit 1`, gated on non-root permission-bit enforcement). Darwin barrier fault injection verifying Python and Rust propagate initial `EIO` immediately while falling back `F_FULLFSYNC -> F_BARRIERFSYNC -> fsync` ONLY on `ENOTSUP`/`EINVAL`/`EOPNOTSUPP` for both files and directories; explicit verification gate for the Node.js libuv `fsyncSync` `EIO` gap prior to Phase 3 freeze. |
-| **4. Mount topology, persistence, and cache relocation** | Linux hidden-child mount fixture (local `/mnt/sub` shadowed by NFS over-mount at `/mnt`) resolved via `statx(STATX_MNT_ID)` / visible parent-ID mount topology; octal-escaped mount paths; `tmpfs`/`ramfs` (`local_locks=true, persistent=false`) accepted ONLY for `durability="cache"` and refused with `NonLocalMountError` for `durability="authoritative"` on BOTH `wal` and `snapshot`; macOS APFS/NFS/FUSE admission (including Node.js cached `/sbin/mount` lookup); two processes with distinct `XDG_RUNTIME_DIR`/`TMPDIR` sharing via `FSQLITE_LOCAL_CACHE_ROOT`, strict `0700` `fstat` on `O_NOFOLLOW \| O_DIRECTORY`, surfaced `effective_path`/`relocated`/`sharing_scope`, and `:memory:` refused unless `allow_memory_fallback=True`. |
-| **5. Initialization ownership and crash matrix** | Kill initializer at every boundary (after `init.lock`, after `data.sqlite` or gen-1 snapshot, before `fsqlite.json`); verify `in-flight` (`2`) vs. `corrupt` (`3`), `fsqlite_meta.store_id` binding, compatible resume vs. conflicting-option refusal (`IncompatibleStoreOptionsError` / `StoreAlreadyExistsError`), and resuming a racing loser after the winner has accepted application writes verifying zero corruption of winner data. |
-| **6. `wal` version guard, transactions, threading, and `fork()`** | Verify linked SQLite `< 3.51.3` admission fails closed with `UnsupportedSqliteVersionError` against each binding’s actual linked SQLite; force post-callback conflict asserting single-invocation `write(fn)` runs `fn` once and raises `WriteConflictError` while opt-in `write_retryable(fn)` retries cleanly with one committed result; verify `SQLITE_LOCKED` fails immediately without backoff; hold a v1 handle through v2 migration asserting `NewerSchemaError` before callback entry on reads and writes; verify whole-callback thread ownership and immediate post-`fork()` handle rejection (`os.getpid()`). |
-| **7. `wal` guest reads, compaction, and `seal()`** | Live `read_only_guest()` with (a) empty `-wal` + concurrent `(0, 0) -> (1, 1)` + `TRUNCATE` checkpoint and (b) active `-wal` + concurrent checkpoint, permitting ONLY a committed pair or `GuestReadRequiresExportError`; WAL growth past `journal_size_limit` under a pinned reader verifying `compact(vacuum=False)` reports partial `(busy, log, checkpointed)`, followed by reader release and `compact(vacuum=True)` verifying pre-`VACUUM` `epoch` rotation (including crash before post-vacuum metadata write), second `TRUNCATE` checkpoint, bounded `wal_bytes`, and `cached_projection` single-tx read + stable explicit primary keys; `seal(dest)` failing closed on existing, inside-store, symlink-into-store, and root-ancestor dests, staging `0600` inside `0700`, and reporting `export_scope` + `has_external_blobs`. |
+| **2. Structural vs. deep verification** | Verify `recognize()` / `open()` / `info` report `depth: "structural"`, `checks.verified_checksums: false`, `checks.verified_sqlite_integrity: false`, reuse the in-process `(st_dev, st_ino)` connection, enforce mount-locality and SQLite `>= 3.51.3` gates on `wal` BEFORE opening SQLite (header-only diagnostic reporting on `info`/`doctor`, fail-closed on `open()`/`validate()`), perform strictly read-only retry on superseded `snapshot` `ENOENT` (zero `leases/` or clock probes), and keep bytes read `O(1)` as store size scales (for example, 1 MiB vs. 100 MiB). Verify `validate [--deep] [--blobs]` (`validate(deep=True)`) reports `depth: "deep"`, checks full SHA-256 (and referenced `CasBlobs` with `--blobs`) and `PRAGMA quick_check`, and surfaces caller `PRAGMA foreign_key_check` rows distinctly in `checks.foreign_key_violations` without misclassifying them as `corrupt`. |
+| **3. OS error propagation (`EACCES`) and Apple durability** | Mode-`000` `fsqlite.json` and unreadable directory MUST return `IoError` (`exit 1`, gated on non-root permission-bit enforcement). Darwin barrier fault injection verifying Python and Rust propagate `EIO`, `ENOSPC`, `EBADF`, `EACCES`, and `EROFS` immediately while falling back `F_FULLFSYNC -> F_BARRIERFSYNC -> fsync` ONLY on `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}` for both files and directories; explicit verification gate for the Node.js libuv `fsyncSync` `EIO` gap prior to Phase 3 freeze. |
+| **4. Mount topology, persistence, and cache relocation** | Linux hidden-child mount fixture (local `/mnt/sub` shadowed by NFS over-mount at `/mnt`) resolved via `statx(STATX_MNT_ID)` / visible parent-ID mount topology (including same-mount-point child over-mount traversal); octal-escaped mount paths; unverified `overlay` classified as `unknown` (fail-closed) unless verified local; `tmpfs`/`ramfs` (`local_locks=true, persistent=false`) accepted ONLY for `durability="cache"` and refused with `NonLocalMountError` for `durability="authoritative"` on BOTH `wal` and `snapshot`; macOS APFS/NFS/FUSE admission (including Node.js cached `/sbin/mount` lookup); nearest-existing-ancestor `realpath` relocation hash on non-existent symlinked paths; two processes with distinct `XDG_RUNTIME_DIR`/`TMPDIR` sharing via `FSQLITE_LOCAL_CACHE_ROOT`, strict `0700` `fstat` on `O_NOFOLLOW \| O_DIRECTORY`, surfaced `effective_path`/`relocated`/`sharing_scope`, and `:memory:` refused unless `allow_memory_fallback=True`. |
+| **5. Initialization ownership and crash matrix** | Kill initializer at every boundary (after `init.lock`, after `data.sqlite` or gen-1 snapshot, before `fsqlite.json`); verify `in-flight` (`2`) vs. `corrupt` (`3`), `fsqlite_meta.store_id` binding, post-lock `fsqlite.json` re-check preventing a delayed loser (same or conflicting engine) from creating artifacts in a live store, `EEXIST` reconciliation on `data.sqlite`, `commits/000000000001.json`, and `fsqlite.json` preserving `store_id` equality on compatible resume, `blobs/` + `blobs/.trash/` + `blobs/cas/` (or `blobs/cache/`) pre-creation and `sync_dir` in `init()`, compatible resume vs. conflicting-option refusal (`IncompatibleStoreOptionsError` / `StoreAlreadyExistsError`), and resuming a racing loser after the winner has accepted application writes verifying zero corruption of winner data. |
+| **6. `wal` version guard, transactions, threading, and `fork()`** | Verify linked SQLite `< 3.51.3` admission fails closed with `UnsupportedSqliteVersionError` against each binding’s actual linked SQLite; force post-callback conflict asserting single-invocation `write(fn)` runs `fn` once and raises `WriteConflictError` while opt-in `write_retryable(fn)` retries cleanly with one committed result; verify `SQLITE_LOCKED` fails immediately without backoff; hold a v1 handle through v2 migration asserting `NewerSchemaError` before callback entry on reads and writes; verify whole-callback thread ownership and immediate post-`fork()` handle rejection (`os.getpid()`) raising `HandleOwnershipError` (`HANDLE_OWNERSHIP_VIOLATION`, `exit 1`). |
+| **7. `wal` guest reads, compaction, and `seal()`** | Live `read_only_guest()` with (a) empty `-wal` + concurrent `(0, 0) -> (1, 1)` + `TRUNCATE` checkpoint and (b) active `-wal` + concurrent checkpoint, permitting ONLY a committed pair or `GuestReadRequiresExportError`; WAL growth past `journal_size_limit` under a pinned reader verifying `compact(vacuum=False)` executes `PRAGMA optimize;` before `PRAGMA wal_checkpoint(TRUNCATE);` and reports partial `(busy, log, checkpointed)`, followed by reader release and `compact(vacuum=True)` verifying BOTH pre-`VACUUM` (crash safety) and post-`VACUUM` (concurrent window closure) `epoch` rotations, second `TRUNCATE` checkpoint, bounded `wal_bytes`, and `cached_projection` single-tx read + stable explicit primary keys; `seal(dest)` failing closed on existing, inside-store, symlink-into-store, and root-ancestor dests, staging `0600` inside `0700`, and reporting `export_scope` + `has_external_blobs`. |
 | **8. `snapshot` irrevocable publication and `EEXIST` reconciliation** | Irrevocable-win schedule: from gen 42 (counter 0), Writer A links gen 43 (val 1) and pauses before post-link check; Writer B reads 43 and commits 44 (val 2); Writer A resumes, finishes `sync_dir`, returns 43 without deleting 43 or replaying; assert counter == 2 and pinned reader on 43 retains access. Test zombie ABA attempt against gap-free `commits/<K>.json` separately. Inject lost-reply `EEXIST` (own `attempt_id` finishes `sync_dir` and returns `N+1`), foreign `attempt_id` (cleans own artifacts only), unreadable destination, and post-link `sync_dir` failure (`CommitOutcomeUnknownError` preserving all files). Verify `schema_version` ceiling on every retry and manifest/DB `user_version` agreement. |
-| **9. `snapshot` local staging, shared mounts, and retirement GC** | Verify zero shared-mount lock calls during mutable `snapshot` writes (local private SQLite staging) and fail-closed on `link(2)` `EOPNOTSUPP`. Two-host NFSv4.1 harness covering GC-gap-free forward probing (cached listing at leased gen 10 with head at 50), stale empty `readdir` probing `commits/000000000001.json`, and negative-lookup revalidation for `read_latest()` vs. `read()`. Retirement-grace and pin-then-revalidate schedules: reader selects yesterday’s head `K` and pauses while two rapid commits (`retain=2`) retire `K`, verifying grace starts at `commits/<K+1>.json` `mtime` via `fs_now` and superseded `ENOENT` retries instead of reporting `corrupt`; cover short reads, base copies, `seal`, lease expiry, and final-name orphans preserved online and swept only under `quiescent=True`. |
+| **9. `snapshot` local staging, shared mounts, and retirement GC** | Verify zero shared-mount lock calls during mutable `snapshot` writes (local private SQLite staging) and fail-closed on `link(2)` `EOPNOTSUPP`. Two-host NFSv4.1 harness covering GC-gap-free forward probing (cached listing at leased gen 10 with head at 50), stale empty `readdir` probing `commits/000000000001.json`, and negative-lookup revalidation for `read_latest()` vs. `read()`. Retirement-grace and pin-then-revalidate schedules: reader selects yesterday’s head `K` and pauses while two rapid commits (`retain=2`) retire `K`, verifying grace starts at `commits/<K+1>.json` `mtime_ms` via `fs_now_ms`, post-pin `commits/<K+1>.json` retirement/safety-margin revalidation rejects late leases past `grace_ms - safety_margin` and retries head `H' > K`, GC aborts or re-scans `leases/` if scan-to-rename exceeds `safety_margin`, superseded `ENOENT` retries instead of reporting `corrupt`, expired leases and stale `.tmp-*` files are directly unlinked (no top-level `.trash/`), and final-name orphans are preserved online and swept only under `quiescent=True`. |
 | **10. `inbox/` coalescing** | Concurrent producers appending envelopes; `<= 1 MiB`, `O_NOFOLLOW`, `id == filename stem`, malformed envelope fail-closed/quarantine, batch limit and `fsqlite_inbox_applied` pruning, and crash between CAS commit and unlink verifying fast-path idempotent unlink without publishing an empty generation. |
-| **11. `DirLock` safety and cross-language wire identity** | Multi-process mutual exclusion via atomic non-empty `rename`; delayed double-reclaim race proving `unlink(owner-<stale_token>.json)` cannot touch a fresh successor; holder suspended past TTL proving stale release cannot remove successor’s lock; shared golden vectors with nonzero-subsecond `darwin_epoch_us`, Linux `linux_jiffies` (with spaces and `)` in `comm`), `boot_id`, `pid_namespace`, `EPERM` alive, `null`/incomparable fallback to `fs_now` TTL, and live cross-runtime contention before testing PID reuse. |
-| **12. `CasBlobs` durability, GC, and `ProjectionManifest`** | Crash model pausing W1 after `link(H)` before `sync_dir(shard)` (and on new shard before `sync_dir(blobs/cas)`) while W2 hits `EEXIST`, verifying W2 syncs target bytes, shard, and `blobs/cas/` before pointer commit. Pause GC after marking old `H` unreferenced and checking age while concurrent dedup writer, slow fresh publisher, and older WAL snapshot reader operate, verifying zero lost blobs under quiescent default and optional `wal` online serialized mode. Cross-language GC after publisher exit with 1 live hash, 1 orphan, and malformed/missing `fsqlite_blob_refs` (must delete zero blobs), plus `blobs/cas/` vs. `blobs/cache/` separation. `ProjectionManifest` mid-read replacement stability retry loop, 1 s racy-mtime re-hash guard, POSIX relative paths, and no-follow symlinks. |
+| **11. `DirLock` safety and cross-language wire identity** | Multi-process mutual exclusion via atomic non-empty `rename`; delayed double-reclaim race proving `unlink(owner-<stale_token>.json)` cannot touch a fresh successor; holder suspended past TTL proving stale release cannot remove successor’s lock; `owner.boot_id != local_boot_id` with matching `host` instant-reclaiming ONLY on `local_locks == true` while falling back to `fs_now_ms` TTL expiry on `local_locks == false`; shared golden vectors with nonzero-subsecond `darwin_epoch_us`, Linux `linux_jiffies` (with spaces and `)` in `comm`), `boot_id`, `pid_namespace`, `EPERM` alive, `null`/incomparable fallback to `fs_now_ms` TTL, and live cross-runtime contention before testing PID reuse. |
+| **12. `CasBlobs` durability, GC, and `ProjectionManifest`** | Crash model pausing W1 after `link(H)` before `sync_dir(shard)` (and on new shard before `sync_dir(blobs/cas)`) while W2 hits `EEXIST`, verifying W2 syncs target bytes, shard, and `blobs/cas/` before pointer commit. Verify unconditional Step 3 `BEGIN IMMEDIATE` `lstat`+re-link guard on `wal` `CasBlobs` writes; pause GC after marking old `H` unreferenced while concurrent dedup writer, slow fresh publisher, and active WAL read-transaction blob reader operate, verifying zero lost blobs under quiescent default (`quiescent=True`) and optional `wal` online serialized mode (`quiescent=False`, protecting in-transaction blob opens). Cross-language GC after publisher exit with 1 live hash, 1 orphan, and malformed/missing `fsqlite_blob_refs` (must delete zero blobs), plus `blobs/cas/` vs. `blobs/cache/` separation and unified `blobs/.tmp-<uuid>` / `blobs/.trash/` paths. `ProjectionManifest` mid-read replacement stability retry loop, 1 s racy-mtime re-hash guard, POSIX relative paths, and no-follow symlinks. |
 | **13. Cross-language round-trips** | Matrix of `init -> write -> read -> validate -> compact/gc -> seal` across Python, TypeScript, and Rust on shared `wal`, `snapshot`, `DirLock`, `CasBlobs`, and `ProjectionManifest` stores verifying identical SQLite rows, manifests, exit codes, and normalized CLI `--json` outputs. |
 
 ## References

@@ -170,10 +170,10 @@ the filesystem-type denylist (while Node on macOS uses a read-only `/sbin/mount`
 cached per `st_dev`, verified before freezing Phase 3). When a caller opens a disposable
 `durability="cache"` store on a non-local mount (such as NFS `$HOME`), `fsqlite`
 auto-relocates the live `wal` database onto a verified `0700` local directory
-(`FSQLITE_LOCAL_CACHE_ROOT`, `$XDG_RUNTIME_DIR`, or `$TMPDIR`/`/tmp` keyed by
-`sha256(utf8(realpath))[:32]`), surfaces `effective_path` and `sharing_scope`, and fails
-closed if no local filesystem exists unless the caller explicitly opts into
-`allow_memory_fallback=True`.
+(`FSQLITE_LOCAL_CACHE_ROOT`, `$XDG_RUNTIME_DIR`, `$XDG_CACHE_HOME/fsqlite-cache`, or
+`$TMPDIR`/`/tmp` keyed by `sha256(utf8(canonical_path))[:32]`), surfaces
+`effective_path` and `sharing_scope`, and fails closed if no local filesystem exists
+unless the caller explicitly opts into `allow_memory_fallback=True`.
 
 ### P3: 100% SQLite Feature Parity
 
@@ -306,19 +306,21 @@ imports:
 - **Soft WAL growth targets and honest compaction:** `journal_size_limit` and
   `wal_autocheckpoint` are configured as **soft targets** rather than hard bounds,
   because a pinned reader can temporarily retain WAL frames past target.
-  `compact(vacuum=False)` runs `PRAGMA wal_checkpoint(TRUNCATE)`, inspects the returned
-  `(busy, log, checkpointed)` triple explicitly (surfacing busy or partial checkpoints
-  rather than ignoring them), and runs `PRAGMA optimize`.
+  `compact(vacuum=False)` runs `PRAGMA optimize;` first (so refreshed planner statistics
+  writes are checkpointed), then runs `PRAGMA wal_checkpoint(TRUNCATE);` and inspects
+  the returned `(busy, log, checkpointed)` triple explicitly (surfacing busy or partial
+  checkpoints rather than ignoring them).
 - **Automatic planner hygiene:** Run `PRAGMA optimize` on clean close and periodic
   maintenance so SQLite refreshes table statistics automatically.
 - **Crash-safe post-backfill compaction:** Bulk backfills fetched in reverse
   chronological order (`DESC`) leave roughly 50% empty space inside B-tree leaf pages
   due to split heuristics.
   `compact(vacuum=True)` rotates `fsqlite_revision.epoch` in a committed transaction
-  **before** running `VACUUM` (so implicit rowid renumbering or mid-compaction crashes
-  never leave warm caches stale), runs `VACUUM`, and executes a **second
-  `PRAGMA wal_checkpoint(TRUNCATE)`** afterward to reclaim WAL frames written by
-  `VACUUM`.
+  **before** running `VACUUM` (for crash safety if compaction aborts mid-flight), runs
+  `VACUUM`, rotates `fsqlite_revision.epoch` **again immediately after `VACUUM`**
+  (closing the concurrent-reader window between the pre-vacuum commit and `VACUUM`
+  completion), and executes a **second `PRAGMA wal_checkpoint(TRUNCATE);`** afterward to
+  reclaim WAL frames written by `VACUUM` and the post-vacuum `epoch` rotation.
 - **Cross-process warm RAM caches:** Stores expose a monotonic `(epoch, revision)` token
   (`fsqlite_revision`). `cached_projection` reads projected rows and `(epoch, revision)`
   inside **one single read transaction** over **stable explicit primary keys** (never
@@ -328,8 +330,8 @@ imports:
 
 ### P9: The CLI Invents Nothing; Every Implementation Gives the Same Answer
 
-Every operational capability (`info`, `validate`, `stats`, `compact`, `seal`, `gc`,
-`doctor`, `fsinspect`) lives in the core library first.
+Every operational capability (`info`, `validate`, `stats`, `doctor`, `fsinspect`,
+`compact`, `gc`, `seal`) lives in the core library first.
 The `fsqlite` CLI is a thin presentation, argument-parsing, and exit-code wrapper over
 those library calls; it never implements private recovery or mutation logic unavailable
 to library callers.
