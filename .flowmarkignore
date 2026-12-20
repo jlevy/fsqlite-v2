@@ -11,4 +11,5 @@ AGENTS.md
 node_modules/
 target/
 dist/
+dist-test/
 build/

@@ -1,0 +1,9 @@
+packages:
+  - .
+
+minimumReleaseAge: 20160
+minimumReleaseAgeStrict: true
+strictDepBuilds: true
+trustPolicy: no-downgrade
+blockExoticSubdeps: true
+allowBuilds: {}

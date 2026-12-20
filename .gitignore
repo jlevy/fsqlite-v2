@@ -29,6 +29,7 @@ __pycache__/
 htmlcov/
 *.egg-info/
 dist/
+dist-test/
 build/
 
 # TypeScript / Node (pnpm / tsc / tsdown)

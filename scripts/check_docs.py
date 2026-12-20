@@ -28,6 +28,7 @@ SKIP_DIRS = {
     "node_modules",
     "target",
     "dist",
+    "dist-test",
     "build",
     "__pycache__",
 }
