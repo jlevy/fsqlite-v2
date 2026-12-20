@@ -1,0 +1,24 @@
+# Normalize text files to LF across macOS, Linux, and Windows checkouts.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.py text eol=lf
+*.ts text eol=lf
+*.rs text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+Makefile text eol=lf
+
+# Binary formats
+*.sqlite binary
+*.sqlite3 binary
+*.db binary
+*.bin binary
+*.zst binary
+*.gz binary
+*.png binary
+*.gif binary
+*.webp binary

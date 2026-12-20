@@ -1,0 +1,3 @@
+required-version = ">=0.11.26"
+exclude-newer = "14 days"
+no-build = true
