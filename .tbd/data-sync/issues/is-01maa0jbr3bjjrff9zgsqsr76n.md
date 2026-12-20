@@ -3,9 +3,9 @@ type: is
 id: is-01maa0jbr3bjjrff9zgsqsr76n
 title: "Address PR #1 external review E (E1-E14): Branch B init safety, ReadTx/Tx guards, unified GC, and fsinspect/inbox parity"
 kind: task
-status: in_progress
+status: closed
 priority: 0
-version: 16
+version: 17
 spec_path: docs/project/specs/active/plan-2026-12-15-fsqlite-toolkit.md
 delegate: antigravity-4cb0c1b6@192.168.2.128
 labels: []
@@ -27,7 +27,12 @@ child_order_hints:
   - is-01maa0jg05w6etbs7efpky18cg
 hold: null
 hold_until: null
+review: null
 created_at: 2026-12-20T15:19:19.554Z
-updated_at: 2026-12-20T15:19:23.908Z
+updated_at: 2026-12-20T15:39:29.612Z
 started_at: 2026-12-20T15:19:20.018Z
+closed_at: 2026-12-20T15:39:29.612Z
+close_reason: "All 14 Review E findings (E1-E14) dispositioned at 4714969 on PR #1 with green CI"
+resolution: null
+duplicate_of: null
 ---
