@@ -31,9 +31,24 @@ FORMAT_VERSION = "f2.0"
 APP_ID = 1179865420  # 0x4653514C ("FSQL")
 COMMIT_RE = re.compile(r"^([0-9]{12})\.json$")
 OWNER_RE = re.compile(r"^owner-([A-Za-z0-9._-]+)\.json$")
+ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SNAP_RE = re.compile(r"^([0-9]{12})-([A-Za-z0-9._-]+)\.sqlite$")
 SHARD_RE = re.compile(r"^[0-9a-f]{2}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+RECEIPT_KEYS = frozenset(
+    {
+        "version",
+        "attempt_id",
+        "snapshot",
+        "parent_snapshot",
+        "store_id",
+        "schema_version",
+        "sha256",
+        "bytes",
+        "created_at",
+        "writer_id",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -51,6 +66,10 @@ class StoreAlreadyExistsError(ModelError):
 
 class StoreConfigConflictError(ModelError):
     code = "STORE_CONFIG_CONFLICT"
+
+
+class NewerSchemaError(ModelError):
+    code = "NEWER_SCHEMA"
 
 
 class WriteConflictError(ModelError):
@@ -121,6 +140,14 @@ class OutcomeUnknown:
     attempt_id: str
     version: int
     reason: str = ""
+    error_code: str = "COMMIT_OUTCOME_UNKNOWN"
+
+    @property
+    def target_version(self) -> int:
+        return self.version
+
+    def to_exception(self) -> CommitOutcomeUnknownError:
+        return CommitOutcomeUnknownError(self.attempt_id, self.version, self.reason)
 
 
 @dataclass(frozen=True)
@@ -201,15 +228,16 @@ class FileState:
 class DirState:
     ino: int
     entries: dict[str, int] = field(default_factory=dict)
+    mtime_ms: int = 0
 
     def copy(self) -> DirState:
-        return DirState(self.ino, dict(self.entries))
+        return DirState(self.ino, dict(self.entries), self.mtime_ms)
 
 
 @dataclass
 class FSState:
     files: dict[int, FileState] = field(default_factory=dict)
-    dirs: dict[int, DirState] = field(default_factory=lambda: {1: DirState(1, {})})
+    dirs: dict[int, DirState] = field(default_factory=lambda: {1: DirState(1, {}, 1_000_000)})
     root_ino: int = 1
     clock_ms: int = 1_000_000
 
@@ -239,8 +267,8 @@ class FSState:
         self.files = {k: v for k, v in self.files.items() if k in reachable_files}
 
     def canonical_key(self) -> tuple[Any, ...]:
-        """Hashable canonical representation of the reachable directory tree."""
-        out: list[tuple[str, str, bytes | None]] = []
+        """Hashable canonical representation of the reachable tree including observable mtimes."""
+        out: list[tuple[str, str, bytes | None, int]] = []
 
         def walk(d_ino: int, prefix: str) -> None:
             d = self.dirs[d_ino]
@@ -248,10 +276,11 @@ class FSState:
                 child_ino = d.entries[name]
                 full = f"{prefix}/{name}" if prefix else f"/{name}"
                 if child_ino in self.dirs:
-                    out.append((full, "D", None))
+                    out.append((full, "D", None, self.dirs[child_ino].mtime_ms))
                     walk(child_ino, full)
                 elif child_ino in self.files:
-                    out.append((full, "F", self.files[child_ino].data))
+                    f = self.files[child_ino]
+                    out.append((full, "F", f.data, f.mtime_ms))
 
         walk(self.root_ino, "")
         return tuple(out)
@@ -318,6 +347,7 @@ class RemoveDirEntryOp:
     name: str
     expected_ino: int
     is_dir: bool
+    mtime_ms: int = 0
     durable: bool = False
 
     def copy(self) -> RemoveDirEntryOp:
@@ -327,6 +357,7 @@ class RemoveDirEntryOp:
             self.name,
             self.expected_ino,
             self.is_dir,
+            self.mtime_ms,
             self.durable,
         )
 
@@ -341,6 +372,7 @@ class RenameSameDirOp:
     old_name: str
     new_name: str
     target_ino: int
+    mtime_ms: int = 0
     durable: bool = False
 
     def copy(self) -> RenameSameDirOp:
@@ -350,6 +382,7 @@ class RenameSameDirOp:
             self.old_name,
             self.new_name,
             self.target_ino,
+            self.mtime_ms,
             self.durable,
         )
 
@@ -444,10 +477,11 @@ def _apply_op(state: FSState, op: PendingOp, *, apply_src: bool = True, apply_ds
         if parent is None:
             return
         if op.is_dir:
-            state.dirs.setdefault(op.target_ino, DirState(op.target_ino, {}))
+            state.dirs.setdefault(op.target_ino, DirState(op.target_ino, {}, op.mtime_ms))
         else:
             state.files.setdefault(op.target_ino, FileState(op.target_ino, b"", op.mtime_ms))
         parent.entries[op.name] = op.target_ino
+        parent.mtime_ms = op.mtime_ms
     elif isinstance(op, RemoveDirEntryOp):
         parent = state.dirs.get(op.dir_ino)
         if parent is None:
@@ -459,6 +493,7 @@ def _apply_op(state: FSState, op: PendingOp, *, apply_src: bool = True, apply_ds
             if child is not None and child.entries:
                 return
         del parent.entries[op.name]
+        parent.mtime_ms = op.mtime_ms
     elif isinstance(op, RenameSameDirOp):
         parent = state.dirs.get(op.dir_ino)
         if parent is None:
@@ -470,18 +505,21 @@ def _apply_op(state: FSState, op: PendingOp, *, apply_src: bool = True, apply_ds
             return
         del parent.entries[op.old_name]
         parent.entries[op.new_name] = op.target_ino
+        parent.mtime_ms = op.mtime_ms
     elif isinstance(op, RenameCrossDirOp):
         src_parent = state.dirs.get(op.src_dir_ino)
         dst_parent = state.dirs.get(op.dst_dir_ino)
         src_present = src_parent is not None and src_parent.entries.get(op.src_name) == op.target_ino
         if apply_dst and dst_parent is not None and src_present:
             if op.is_dir:
-                state.dirs.setdefault(op.target_ino, DirState(op.target_ino, {}))
+                state.dirs.setdefault(op.target_ino, DirState(op.target_ino, {}, op.mtime_ms))
             else:
                 state.files.setdefault(op.target_ino, FileState(op.target_ino, b"", op.mtime_ms))
             dst_parent.entries[op.dst_name] = op.target_ino
+            dst_parent.mtime_ms = op.mtime_ms
         if apply_src and src_parent is not None and src_present:
             del src_parent.entries[op.src_name]
+            src_parent.mtime_ms = op.mtime_ms
 
 
 class CrashableFS:
@@ -509,10 +547,21 @@ class CrashableFS:
         self._ops: list[PendingOp] = []
         self.faults: list[FaultRule] = []
         self.events: list[ProtocolEvent] = []
-        # Optional shared-mount stale cache fault injection (E6):
+        # Optional shared-mount stale cache fault injection (E6 / A7):
         self._stale_commits_readdir_max: int | None = None
         self._stale_negative_commit_versions: set[int] = set()
         self._uncertain_lookup_versions: set[int] = set()
+        self._stale_listdir_views: dict[str, list[str]] = {}
+
+    def set_stale_listdir(self, path: str, entries: Iterable[str]) -> None:
+        """Inject an independent stale readdir snapshot for ``path`` without affecting direct stat/open."""
+        self._stale_listdir_views[norm_path(path)] = sorted(entries)
+
+    def clear_stale_listdir(self, path: str | None = None) -> None:
+        if path is None:
+            self._stale_listdir_views.clear()
+        else:
+            self._stale_listdir_views.pop(norm_path(path), None)
 
     def inject_stale_commits_cache(
         self,
@@ -550,6 +599,7 @@ class CrashableFS:
         fs._stale_commits_readdir_max = self._stale_commits_readdir_max
         fs._stale_negative_commit_versions = set(self._stale_negative_commit_versions)
         fs._uncertain_lookup_versions = set(self._uncertain_lookup_versions)
+        fs._stale_listdir_views = {k: list(v) for k, v in self._stale_listdir_views.items()}
         return fs
 
     @classmethod
@@ -642,12 +692,15 @@ class CrashableFS:
         return ino is not None and ino in self._live.dirs
 
     def listdir(self, path: str) -> list[str]:
-        ino = self._resolve_ino(path)
+        p = norm_path(path)
+        ino = self._resolve_ino(p)
         if ino is None:
             raise FSError("ENOENT", path)
         d = self._live.dirs.get(ino)
         if d is None:
             raise FSError("ENOTDIR", path)
+        if p in self._stale_listdir_views:
+            return list(self._stale_listdir_views[p])
         return sorted(d.entries.keys())
 
     def stat_mtime_ms(self, path: str) -> int:
@@ -840,7 +893,12 @@ class CrashableFS:
                     raise FSError("EISDIR", dp)
         if src_parent_ino == dst_parent_ino:
             op: PendingOp = RenameSameDirOp(
-                self._alloc_op_id(), src_parent_ino, src_name, dst_name, target_ino
+                self._alloc_op_id(),
+                src_parent_ino,
+                src_name,
+                dst_name,
+                target_ino,
+                mtime_ms=self._live.clock_ms,
             )
         else:
             mtime = self._live.files[target_ino].mtime_ms if not is_dir else self._live.clock_ms
@@ -875,7 +933,14 @@ class CrashableFS:
             raise FSError("ENOENT", p)
         if target_ino in self._live.dirs:
             raise FSError("EISDIR", p)
-        op = RemoveDirEntryOp(self._alloc_op_id(), parent_ino, name, target_ino, is_dir=False)
+        op = RemoveDirEntryOp(
+            self._alloc_op_id(),
+            parent_ino,
+            name,
+            target_ino,
+            is_dir=False,
+            mtime_ms=self._live.clock_ms,
+        )
         _apply_op(self._live, op)
         self._ops.append(op)
         self.events.append(VisibilityEvent("unlink", p, actor))
@@ -894,7 +959,14 @@ class CrashableFS:
             raise FSError("ENOTDIR", p)
         if self._live.dirs[target_ino].entries:
             raise FSError("ENOTEMPTY", p)
-        op = RemoveDirEntryOp(self._alloc_op_id(), parent_ino, name, target_ino, is_dir=True)
+        op = RemoveDirEntryOp(
+            self._alloc_op_id(),
+            parent_ino,
+            name,
+            target_ino,
+            is_dir=True,
+            mtime_ms=self._live.clock_ms,
+        )
         _apply_op(self._live, op)
         self._ops.append(op)
         self.events.append(VisibilityEvent("rmdir", p, actor))
@@ -1083,10 +1155,43 @@ def make_db_payload(
     schema_version: int = 0,
     counter: int = 0,
     applied_events: list[str] | None = None,
-    inbox_applied: list[str] | None = None,
+    inbox_applied: dict[str, int] | list[str] | None = None,
     blob_refs_valid: bool = True,
+    blob_refs: dict[str, Any] | None = None,
     blob_pointers: list[str] | None = None,
+    tables: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    if isinstance(inbox_applied, dict):
+        applied_map = {str(k): int(v) for k, v in sorted(inbox_applied.items())}
+    else:
+        applied_map = {str(eid): 0 for eid in sorted(set(inbox_applied or []))}
+
+    if tables is not None:
+        modeled_tables = json.loads(json.dumps(tables))
+    elif blobs_mode == "cas":
+        modeled_tables = {
+            "docs": {
+                "columns": ["id", "blob_sha256"],
+                "rows": [
+                    {"id": idx, "blob_sha256": h}
+                    for idx, h in enumerate(blob_pointers or [], start=1)
+                ],
+            }
+        }
+    else:
+        modeled_tables = {"docs": {"columns": ["id"], "rows": []}}
+
+    if blob_refs is not None:
+        modeled_blob_refs: dict[str, Any] | None = json.loads(json.dumps(blob_refs))
+    elif blobs_mode == "cas":
+        modeled_blob_refs = (
+            {"registry_version": 1, "columns": [["docs", "blob_sha256"]]}
+            if blob_refs_valid
+            else {"registry_version": 99, "columns": []}
+        )
+    else:
+        modeled_blob_refs = None
+
     return {
         "app_id": APP_ID,
         "quick_check_ok": True,
@@ -1099,14 +1204,174 @@ def make_db_payload(
         },
         "counter": counter,
         "applied_events": list(applied_events or []),
-        "fsqlite_inbox_applied": sorted(set(inbox_applied or [])),
-        "fsqlite_blob_refs": (
-            {"registry_version": 1, "columns": [["docs", "blob_sha256"]]}
-            if blobs_mode == "cas" and blob_refs_valid
-            else (None if blobs_mode != "cas" else {"registry_version": 99, "columns": []})
-        ),
-        "blob_pointers": list(blob_pointers or []),
+        "fsqlite_inbox_applied": applied_map,
+        "fsqlite_blob_refs": modeled_blob_refs,
+        "tables": modeled_tables,
     }
+
+
+def _get_inbox_applied_map(db: dict[str, Any]) -> dict[str, int]:
+    """Return a mutable copy of ``fsqlite_inbox_applied`` mapping envelope_id -> applied_at_ms."""
+    raw = db.get("fsqlite_inbox_applied")
+    if isinstance(raw, dict):
+        out: dict[str, int] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or type(v) is not int:
+                raise CorruptStoreError(f"Invalid fsqlite_inbox_applied entry: {k!r}: {v!r}")
+            out[k] = v
+        return out
+    if isinstance(raw, list):
+        return {str(eid): 0 for eid in raw}
+    raise CorruptStoreError("Missing or malformed fsqlite_inbox_applied table")
+
+
+def validate_blob_refs_registry(db: dict[str, Any]) -> list[tuple[str, str]]:
+    """Validate fsqlite_blob_refs schema AND verify every (table, column) target exists in db."""
+    reg = db.get("fsqlite_blob_refs")
+    if not isinstance(reg, dict):
+        raise CorruptStoreError("Missing or invalid fsqlite_blob_refs registry")
+    if type(reg.get("registry_version")) is not int or reg.get("registry_version") != 1:
+        raise CorruptStoreError(
+            f"Unsupported fsqlite_blob_refs registry_version: {reg.get('registry_version')!r}"
+        )
+    cols = reg.get("columns")
+    if not isinstance(cols, list) or len(cols) == 0:
+        raise CorruptStoreError("Missing or empty fsqlite_blob_refs.columns")
+    tables = db.get("tables")
+    if not isinstance(tables, dict):
+        raise CorruptStoreError("Missing modeled database tables for fsqlite_blob_refs validation")
+
+    validated: list[tuple[str, str]] = []
+    for entry in cols:
+        if (
+            not isinstance(entry, (list, tuple))
+            or len(entry) != 2
+            or not isinstance(entry[0], str)
+            or not isinstance(entry[1], str)
+            or not entry[0]
+            or not entry[1]
+        ):
+            raise CorruptStoreError(f"Malformed fsqlite_blob_refs target entry: {entry!r}")
+        table_name, col_name = entry[0], entry[1]
+        tdef = tables.get(table_name)
+        if not isinstance(tdef, dict):
+            raise CorruptStoreError(
+                f"fsqlite_blob_refs references nonexistent table {table_name!r}"
+            )
+        tcols = tdef.get("columns")
+        trows = tdef.get("rows")
+        if not isinstance(tcols, list) or not isinstance(trows, list):
+            raise CorruptStoreError(f"Malformed table definition for {table_name!r}")
+        if col_name not in tcols:
+            raise CorruptStoreError(
+                f"fsqlite_blob_refs references nonexistent column {table_name}.{col_name}"
+            )
+        validated.append((table_name, col_name))
+    return validated
+
+
+def extract_live_blob_refs(db: dict[str, Any]) -> set[str]:
+    """Extract live 64-hex CAS hashes directly from validated (table, column) cells in db."""
+    targets = validate_blob_refs_registry(db)
+    tables = db["tables"]
+    live_hashes: set[str] = set()
+    for table_name, col_name in targets:
+        for row in tables[table_name]["rows"]:
+            if not isinstance(row, dict):
+                raise CorruptStoreError(f"Malformed row in table {table_name!r}")
+            val = row.get(col_name)
+            if val is None:
+                continue
+            if not isinstance(val, str) or not HEX64_RE.match(val):
+                raise CorruptStoreError(
+                    f"Invalid CAS hash value in {table_name}.{col_name}: {val!r}"
+                )
+            live_hashes.add(val)
+    return live_hashes
+
+
+def validate_commit_receipt(
+    manifest: Any,
+    *,
+    expected_version: int,
+    expected_store_id: str | None = None,
+    expected_parent_snapshot: str | None = None,
+    check_parent_snapshot: bool = False,
+) -> dict[str, Any]:
+    """Strictly validate a commits/<12-digit>.json receipt including exact derived snapshot binding."""
+    if not isinstance(manifest, dict):
+        raise CorruptStoreError("Commit receipt is not a JSON object")
+    if set(manifest.keys()) != RECEIPT_KEYS:
+        raise CorruptStoreError(
+            f"Commit receipt schema keys mismatch: got {sorted(manifest.keys())}"
+        )
+
+    ver = manifest["version"]
+    if type(ver) is not int or ver != expected_version or not (1 <= ver <= 999_999_999_999):
+        raise CorruptStoreError(
+            f"Commit receipt version mismatch: {ver!r} != {expected_version}"
+        )
+
+    att = manifest["attempt_id"]
+    if not isinstance(att, str) or not ATTEMPT_ID_RE.match(att):
+        raise CorruptStoreError(f"Invalid commit receipt attempt_id: {att!r}")
+
+    snap_name = manifest["snapshot"]
+    expected_snap = f"{gen_str(expected_version)}-{att}.sqlite"
+    if not isinstance(snap_name, str) or not SNAP_RE.match(snap_name) or snap_name != expected_snap:
+        raise CorruptStoreError(
+            f"Commit receipt snapshot mismatch: {snap_name!r} != expected {expected_snap!r}"
+        )
+
+    parent_snap = manifest["parent_snapshot"]
+    if expected_version == 1:
+        if parent_snap is not None:
+            raise CorruptStoreError("Gen-1 commit receipt parent_snapshot must be null")
+    else:
+        if not isinstance(parent_snap, str):
+            raise CorruptStoreError(
+                f"Gen-{expected_version} commit receipt parent_snapshot must be a string"
+            )
+        pm_match = SNAP_RE.match(parent_snap)
+        if not pm_match or int(pm_match.group(1)) >= expected_version:
+            raise CorruptStoreError(
+                f"Invalid parent_snapshot {parent_snap!r} for generation {expected_version}"
+            )
+        if check_parent_snapshot and parent_snap != expected_parent_snapshot:
+            raise CorruptStoreError(
+                f"Broken parent_snapshot chain at gen {expected_version}: "
+                f"{parent_snap!r} != {expected_parent_snapshot!r}"
+            )
+
+    sid = manifest["store_id"]
+    if not isinstance(sid, str) or not sid:
+        raise CorruptStoreError("Invalid commit receipt store_id")
+    if expected_store_id is not None and sid != expected_store_id:
+        raise CorruptStoreError(
+            f"Commit receipt store_id mismatch: {sid!r} != {expected_store_id!r}"
+        )
+
+    sv = manifest["schema_version"]
+    if type(sv) is not int or not (-(1 << 31) <= sv < (1 << 31)):
+        raise CorruptStoreError(f"Invalid commit receipt schema_version: {sv!r}")
+
+    digest = manifest["sha256"]
+    if not isinstance(digest, str) or not HEX64_RE.match(digest):
+        raise CorruptStoreError(f"Invalid commit receipt sha256: {digest!r}")
+
+    nbytes = manifest["bytes"]
+    if type(nbytes) is not int or nbytes <= 0:
+        raise CorruptStoreError(f"Invalid commit receipt bytes: {nbytes!r}")
+
+    created_at = manifest["created_at"]
+    if not isinstance(created_at, str) or not created_at:
+        raise CorruptStoreError("Invalid commit receipt created_at")
+
+    writer_id = manifest["writer_id"]
+    if not isinstance(writer_id, str) or not writer_id:
+        raise CorruptStoreError("Invalid commit receipt writer_id")
+
+    return manifest
 
 
 def resolve_head(
@@ -1173,33 +1438,308 @@ def verify_snapshot_entry(
     manifest_path = f"{store_dir}/commits/{gen_str(version)}.json"
     if not fs.is_file(manifest_path):
         raise CorruptStoreError(f"Missing commit manifest {manifest_path}")
-    manifest = fs.read_json(manifest_path)
-    if manifest.get("version") != version:
-        raise CorruptStoreError("Manifest version mismatch")
-    snap_name = manifest.get("snapshot")
-    if not isinstance(snap_name, str) or not SNAP_RE.match(snap_name):
-        raise CorruptStoreError("Invalid snapshot filename in manifest")
-    if expected_store_id is not None and manifest.get("store_id") != expected_store_id:
-        raise CorruptStoreError("Manifest store_id mismatch")
+    manifest = validate_commit_receipt(
+        fs.read_json(manifest_path),
+        expected_version=version,
+        expected_store_id=expected_store_id,
+    )
+    snap_name = manifest["snapshot"]
     snap_path = f"{store_dir}/snapshots/{snap_name}"
     if not fs.is_file(snap_path):
         raise CorruptStoreError(f"Missing snapshot payload {snap_path}")
     raw = fs.read_file(snap_path)
-    if len(raw) != manifest.get("bytes") or sha256_hex(raw) != manifest.get("sha256"):
+    if len(raw) != manifest["bytes"] or sha256_hex(raw) != manifest["sha256"]:
         raise CorruptStoreError(f"Snapshot checksum/size mismatch for {snap_path}")
     db = decode_db(raw)
     meta = db.get("fsqlite_meta", {})
     if meta.get("format") != FORMAT_VERSION or meta.get("engine") != "snapshot":
         raise CorruptStoreError("Invalid fsqlite_meta in snapshot")
-    if meta.get("store_id") != manifest.get("store_id"):
+    if meta.get("store_id") != manifest["store_id"]:
         raise CorruptStoreError("Snapshot fsqlite_meta.store_id mismatch")
     if expected_blobs_mode is not None and meta.get("blobs_mode") != expected_blobs_mode:
         raise CorruptStoreError("Snapshot blobs_mode mismatch")
-    if db.get("user_version") != manifest.get("schema_version"):
+    if db.get("user_version") != manifest["schema_version"]:
         raise CorruptStoreError("Snapshot user_version != manifest.schema_version")
     if expected_schema_version is not None and db.get("user_version") != expected_schema_version:
         raise CorruptStoreError("Snapshot schema_version mismatch")
     return manifest, db
+
+
+# ---------------------------------------------------------------------------
+# Shared Steppable Receipt Publication & Reconciliation Protocol (A1, A3)
+# ---------------------------------------------------------------------------
+
+
+class ReceiptPublisher:
+    """One shared steppable receipt publication & reconciliation state machine.
+
+    Used by ALL ``snapshot`` receipt publishers: ``InitSession`` (Gen 1),
+    ``SnapshotCounterWriter``, ``InboxDrainerSession``, ``InboxPrunerSession``,
+    and ``CasBlobWriterSession``.
+
+    Steps:
+    1. ``sync_parent_commits_dir`` (for ``target_version > 1``): predecessor
+       durability barrier ``sync_dir(commits/)`` strictly BEFORE ``link()``.
+    2. ``link_commit``: irrevocable create-only ``link(tmp_manifest, commits/<V>.json)``.
+    3. ``reconcile_eexist_or_ambiguous`` (on EEXIST / ambiguous I/O error):
+       strict schema + exact ``<12-digit-V>-<attempt_id>.sqlite`` reconciliation.
+    4. ``sync_commit_dir``: post-link durability barrier ``sync_dir(commits/)``.
+    5. ``cleanup_temp_or_loser``: remove ONLY own ``.tmp`` (on win) or own
+       ``.tmp`` + own ``snapshots/<V>-<attempt_id>.sqlite`` (ONLY on proven
+       schema-valid foreign win with distinct ``attempt_id`` AND ``snapshot``).
+    """
+
+    def __init__(
+        self,
+        fs: CrashableFS,
+        *,
+        store_dir: str,
+        actor: str,
+        target_version: int,
+        attempt_id: str,
+        store_id: str,
+        snap_name: str,
+        tmp_manifest_path: str,
+        parent_version: int | None = None,
+        parent_snapshot: str | None = None,
+        skip_parent_commits_sync: bool = False,
+        skip_post_link_sync_dir: bool = False,
+        unlink_own_snapshot_on_eexist_blindly: bool = False,
+        naive_unlink_and_retry_if_head_advanced: bool = False,
+    ) -> None:
+        self.fs = fs
+        self.store_dir = store_dir
+        self.actor = actor
+        self.target_version = target_version
+        self.attempt_id = attempt_id
+        self.store_id = store_id
+        self.snap_name = snap_name
+        self.tmp_manifest_path = tmp_manifest_path
+        self.parent_version = parent_version
+        self.parent_snapshot = parent_snapshot
+        self.skip_parent_commits_sync = skip_parent_commits_sync
+        self.skip_post_link_sync_dir = skip_post_link_sync_dir
+        self.unlink_own_snapshot_on_eexist_blindly = unlink_own_snapshot_on_eexist_blindly
+        self.naive_unlink_and_retry_if_head_advanced = naive_unlink_and_retry_if_head_advanced
+
+        self.dest_path = f"{store_dir}/commits/{gen_str(target_version)}.json"
+        self.snap_path = f"{store_dir}/snapshots/{snap_name}"
+        self.commits_dir = f"{store_dir}/commits"
+
+        if target_version > 1 and not skip_parent_commits_sync:
+            self.next_step_name = "sync_parent_commits_dir"
+        else:
+            self.next_step_name = "link_commit"
+
+        self.result: Literal[
+            "committed",
+            "foreign_win",
+            "unknown",
+            "io_error",
+            "blind_eexist_bug",
+            "naive_rollback_bug",
+        ] | None = None
+        self.outcome: Outcome | None = None
+        self.winning_manifest: dict[str, Any] | None = None
+        self.won_via_reconcile: bool = False
+        self._resolution: Literal["own_win", "foreign_win"] | None = None
+
+    @property
+    def done(self) -> bool:
+        return self.result is not None
+
+    def _cleanup_own_unlinked_staging(self) -> None:
+        try:
+            self.fs.unlink(self.tmp_manifest_path, actor=self.actor)
+        except FSError:
+            pass
+        try:
+            self.fs.unlink(self.snap_path, actor=self.actor)
+        except FSError:
+            pass
+
+    def _finish(
+        self,
+        result: Literal[
+            "committed",
+            "foreign_win",
+            "unknown",
+            "io_error",
+            "blind_eexist_bug",
+            "naive_rollback_bug",
+        ],
+        outcome: Outcome,
+    ) -> None:
+        self.result = result
+        self.outcome = outcome
+        self.next_step_name = "done"
+
+    def step(self) -> bool:
+        if self.done:
+            return False
+
+        if self.next_step_name == "sync_parent_commits_dir":
+            try:
+                self.fs.sync_dir(self.commits_dir, actor=self.actor)
+            except (IoError, FSError) as err:
+                # Failed predecessor barrier aborts strictly BEFORE link(), leaving ZERO child receipt.
+                self._cleanup_own_unlinked_staging()
+                self._finish("io_error", ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                return False
+            self.next_step_name = "link_commit"
+            return True
+
+        if self.next_step_name == "link_commit":
+            try:
+                self.fs.link(self.tmp_manifest_path, self.dest_path, actor=self.actor)
+            except FSError as err:
+                if err.code == "EEXIST":
+                    self.next_step_name = "reconcile_eexist_or_ambiguous"
+                    return True
+                self._cleanup_own_unlinked_staging()
+                self._finish("io_error", ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                return False
+            except IoError as err:
+                if err.errno in ("EOPNOTSUPP", "ENOSYS", "EXDEV"):
+                    self._cleanup_own_unlinked_staging()
+                    self._finish("io_error", ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                    return False
+                if err.errno in ("ETIMEDOUT", "EIO", "ESTALE"):
+                    self.next_step_name = "reconcile_eexist_or_ambiguous"
+                    return True
+                # Preserve ALL artifacts on unrecognized ambiguous I/O error!
+                self._finish(
+                    "unknown",
+                    OutcomeUnknown(self.attempt_id, self.target_version, str(err)),
+                )
+                return False
+
+            if self.skip_post_link_sync_dir:
+                self._resolution = "own_win"
+                self.next_step_name = "cleanup_temp_or_loser"
+            else:
+                self.next_step_name = "sync_commit_dir"
+            return True
+
+        if self.next_step_name == "reconcile_eexist_or_ambiguous":
+            if self.unlink_own_snapshot_on_eexist_blindly:
+                # BUGGY negative counterexample: deletes own snapshot BEFORE inspecting receipt!
+                try:
+                    self.fs.unlink(self.snap_path, actor=self.actor)
+                    self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor)
+                except FSError:
+                    pass
+                self._finish(
+                    "blind_eexist_bug",
+                    Ack(version=self.target_version, value=self.attempt_id),
+                )
+                return False
+
+            try:
+                if not self.fs.is_file(self.dest_path):
+                    raise CorruptStoreError(
+                        f"Target commit receipt {self.dest_path} missing after ambiguous link error"
+                    )
+                raw_manifest = self.fs.read_json(self.dest_path)
+                manifest = validate_commit_receipt(
+                    raw_manifest,
+                    expected_version=self.target_version,
+                    expected_store_id=self.store_id,
+                    expected_parent_snapshot=self.parent_snapshot,
+                    check_parent_snapshot=(
+                        self.target_version > 1 and self.parent_snapshot is not None
+                    ),
+                )
+            except (CorruptStoreError, IoError, FSError) as err:
+                # Indeterminate outcome -> preserve ALL files & inputs, prohibit replay!
+                self._finish(
+                    "unknown",
+                    OutcomeUnknown(self.attempt_id, self.target_version, str(err)),
+                )
+                return False
+
+            # Own attempt won (lost link reply / own EEXIST)!
+            if (
+                manifest["attempt_id"] == self.attempt_id
+                and manifest["snapshot"] == self.snap_name
+                and manifest["store_id"] == self.store_id
+            ):
+                self.winning_manifest = manifest
+                self.won_via_reconcile = True
+                if self.skip_post_link_sync_dir:
+                    self._resolution = "own_win"
+                    self.next_step_name = "cleanup_temp_or_loser"
+                else:
+                    self.next_step_name = "sync_commit_dir"
+                return True
+
+            # Proven foreign win ONLY when receipt is schema-valid AND BOTH attempt_id AND derived
+            # snapshot filename are strictly distinct from this attempt!
+            if (
+                manifest["attempt_id"] != self.attempt_id
+                and manifest["snapshot"] != self.snap_name
+            ):
+                self.winning_manifest = manifest
+                self._resolution = "foreign_win"
+                self.next_step_name = "cleanup_temp_or_loser"
+                return True
+
+            # Any other inconsistency -> preserve ALL files & inputs, prohibit replay!
+            self._finish(
+                "unknown",
+                OutcomeUnknown(
+                    self.attempt_id,
+                    self.target_version,
+                    "Inconsistent receipt identity",
+                ),
+            )
+            return False
+
+        if self.next_step_name == "sync_commit_dir":
+            if self.naive_unlink_and_retry_if_head_advanced:
+                # BUGGY (A1 counterexample): unlinks own published slot if head advanced!
+                head, _ = resolve_head(self.fs, self.store_dir)
+                if head > self.target_version:
+                    try:
+                        self.fs.unlink(self.dest_path, actor=self.actor)
+                    except FSError:
+                        pass
+                    self._cleanup_own_unlinked_staging()
+                    self._finish("naive_rollback_bug", Conflict("Naive rollback bug"))
+                    return False
+
+            try:
+                self.fs.sync_dir(self.commits_dir, actor=self.actor)
+            except IoError as err:
+                # Preserve ALL files (receipt + snapshot + tmp + caller inputs) and report OutcomeUnknown!
+                self._finish(
+                    "unknown",
+                    OutcomeUnknown(self.attempt_id, self.target_version, str(err)),
+                )
+                return False
+
+            self._resolution = "own_win"
+            self.next_step_name = "cleanup_temp_or_loser"
+            return True
+
+        if self.next_step_name == "cleanup_temp_or_loser":
+            if self._resolution == "own_win":
+                try:
+                    self.fs.unlink(self.tmp_manifest_path, actor=self.actor)
+                except FSError:
+                    pass
+                self._finish(
+                    "committed",
+                    Ack(version=self.target_version, value=self.attempt_id),
+                )
+                return False
+            if self._resolution == "foreign_win":
+                self._cleanup_own_unlinked_staging()
+                self._finish("foreign_win", Conflict("CAS race lost"))
+                return False
+            raise AssertionError(f"Unexpected resolution in cleanup_temp_or_loser: {self._resolution!r}")
+
+        raise AssertionError(f"Unknown ReceiptPublisher step: {self.next_step_name}")
 
 
 # ---------------------------------------------------------------------------
@@ -1215,29 +1755,41 @@ class ProcessIdentity:
     pid: int
     pid_start: int | None
     pid_start_unit: str | None = "linux_jiffies"
+    platform: Literal["linux", "darwin"] = "linux"
 
 
 class ProcessTable:
-    """Tracks live processes across hosts/boots/namespaces for DirLock stale proof."""
+    """Tracks live processes across platforms/hosts/boots/namespaces for DirLock stale proof."""
 
     def __init__(self) -> None:
-        # key: (host, boot_id, pid_namespace) -> {pid: (pid_start, pid_start_unit, eperm)}
-        self._alive: dict[tuple[str, str | None, str | None], dict[int, tuple[int | None, str | None, bool]]] = {}
+        # key: (platform, host, boot_id, pid_namespace) -> {pid: (pid_start, pid_start_unit, eperm)}
+        self._alive: dict[
+            tuple[str, str, str | None, str | None],
+            dict[int, tuple[int | None, str | None, bool]],
+        ] = {}
 
     def register(self, proc: ProcessIdentity, *, eperm: bool = False) -> None:
-        bucket = self._alive.setdefault((proc.host, proc.boot_id, proc.pid_namespace), {})
+        bucket = self._alive.setdefault(
+            (proc.platform, proc.host, proc.boot_id, proc.pid_namespace), {}
+        )
         bucket[proc.pid] = (proc.pid_start, proc.pid_start_unit, eperm)
 
     def kill(self, proc: ProcessIdentity) -> None:
-        bucket = self._alive.get((proc.host, proc.boot_id, proc.pid_namespace))
+        bucket = self._alive.get((proc.platform, proc.host, proc.boot_id, proc.pid_namespace))
         if bucket is not None:
             bucket.pop(proc.pid, None)
 
     def probe(
         self, local: ProcessIdentity, pid: int
     ) -> tuple[bool, int | None, str | None]:
-        """Return (is_alive, observed_pid_start, observed_unit) on local's host/boot/ns."""
-        bucket = self._alive.get((local.host, local.boot_id, local.pid_namespace), {})
+        """Return (is_alive, observed_pid_start, observed_unit) on local's platform/host/boot/ns.
+
+        Processes registered with ``eperm=True`` still report ``is_alive=True`` because
+        ``kill(pid, 0) == EPERM`` proves the PID exists and is alive.
+        """
+        bucket = self._alive.get(
+            (local.platform, local.host, local.boot_id, local.pid_namespace), {}
+        )
         entry = bucket.get(pid)
         if entry is None:
             return False, None, None
@@ -1250,8 +1802,28 @@ class DirLockFaultMode:
 
     path_based_rename_reclaim: bool = False
     skip_post_rename_sync_reconcile: bool = False
+    skip_reconcile_sync_dir: bool = False
     trust_boot_id_on_shared_mount: bool = False
     skip_tmp_dir_sync: bool = False
+
+
+def _pid_namespace_comparable(local: ProcessIdentity, owner: dict[str, Any]) -> bool:
+    """Check whether owner and local share a comparable same-platform PID namespace."""
+    o_platform = owner.get("platform")
+    if o_platform is not None and o_platform != local.platform:
+        return False
+    o_ns = owner.get("pid_namespace")
+    if local.platform == "linux":
+        return (
+            isinstance(o_ns, str)
+            and len(o_ns) > 0
+            and isinstance(local.pid_namespace, str)
+            and len(local.pid_namespace) > 0
+            and o_ns == local.pid_namespace
+        )
+    if local.platform == "darwin":
+        return o_ns is None and local.pid_namespace is None
+    return False
 
 
 def is_lock_owner_stale(
@@ -1263,44 +1835,48 @@ def is_lock_owner_stale(
     *,
     bug_mode: DirLockFaultMode | None = None,
 ) -> bool:
-    """Evaluate normative DirLock stale rules (format-spec.md)."""
+    """Evaluate normative DirLock stale rules separating proven vs. inconclusive identity."""
     mode = bug_mode or DirLockFaultMode()
     o_host = owner.get("host")
     o_boot = owner.get("boot_id")
-    o_ns = owner.get("pid_namespace")
     o_pid = owner.get("pid")
     o_start = owner.get("pid_start")
     o_unit = owner.get("pid_start_unit")
     o_ttl = owner.get("ttl_ms")
 
     if o_host == local.host:
-        # Reboot proof: valid ONLY when local_locks == True!
+        # 1. Reboot proof: valid ONLY when local_locks == True!
         if o_boot is not None and local.boot_id is not None and o_boot != local.boot_id:
             if fs.local_locks or mode.trust_boot_id_on_shared_mount:
                 return True
-            # On local_locks == False, different boot_id is inconclusive (shared hostname).
+            # On local_locks == False, different boot_id is inconclusive -> fall through to TTL.
+        # 2. Same-boot PID proof: requires explicit platform/namespace compatibility.
         elif (
             o_boot is not None
             and local.boot_id is not None
             and o_boot == local.boot_id
-            and (
-                (o_ns is None and local.pid_namespace is None)
-                or (o_ns is not None and local.pid_namespace is not None and o_ns == local.pid_namespace)
-            )
-            and isinstance(o_pid, int)
+            and _pid_namespace_comparable(local, owner)
+            and type(o_pid) is int
+            and o_pid >= 1
         ):
             alive, obs_start, obs_unit = procs.probe(local, o_pid)
             if not alive:
+                # ESRCH within proven same host/boot/platform/namespace -> proven dead.
                 return True
+            # Live PID (kill(0) == 0 or EPERM): compare start time ONLY when both starts
+            # and units are non-null and equal!
             if (
                 o_start is not None
                 and obs_start is not None
                 and o_unit is not None
+                and obs_unit is not None
                 and o_unit == obs_unit
-                and o_start != obs_start
             ):
-                return True
-            return False
+                if o_start != obs_start:
+                    return True  # PID recycled -> proven dead.
+                return False  # Proven same live process identity.
+            # Missing pid_start or incomparable pid_start_unit -> inconclusive!
+            # Route straight to filesystem-clock TTL expiry below.
 
     # Cross-host or inconclusive same-host -> strict fs_now_ms TTL expiry.
     mtime_ms = fs.stat_mtime_ms(owner_path)
@@ -1344,6 +1920,7 @@ class DirLockSession:
         self.outcome: Outcome | None = None
         self._attempts = 0
         self._observed_stale_token: str | None = None
+        self._pending_io_error: IoError | None = None
 
     @property
     def done(self) -> bool:
@@ -1360,26 +1937,52 @@ class DirLockSession:
             pass
 
     def _reconcile_own_lock(self) -> None:
-        """Token-scoped reconciliation after post-rename sync_dir or ambiguous rename error."""
+        """Token-scoped crash-durable cleanup after failed sync_dir or ambiguous rename error."""
+        unlinked_own = False
         try:
             self.fs.unlink(self.lock_owner, actor=self.token)
+            unlinked_own = True
         except FSError:
             pass
         try:
             self.fs.rmdir(self.lock_dir, actor=self.token)
         except FSError:
             pass
+        if unlinked_own and self.fs.is_dir(self.lock_dir):
+            try:
+                self.fs.sync_dir(self.lock_dir, actor=self.token)
+            except (IoError, FSError):
+                pass
         self._cleanup_tmp()
+        if not self.bug_mode.skip_reconcile_sync_dir and self.fs.is_dir(self.locks_dir):
+            try:
+                self.fs.sync_dir(self.locks_dir, actor=self.token)
+            except IoError:
+                pass
+
+    def _retry_or_timeout(self, reason: str) -> bool:
+        if self._attempts >= self.max_attempts:
+            self._cleanup_tmp()
+            self._finish(ErrorOutcome("LOCK_TIMEOUT", "LockTimeoutError", reason))
+            return False
+        self.next_step_name = "publish_rename"
+        return True
 
     def step(self) -> bool:
         if self.done:
             return False
 
         if self.next_step_name == "stage":
+            if self.max_attempts < 1:
+                self._finish(
+                    ErrorOutcome("INVALID_ARGUMENT", "InvalidArgumentError", "max_attempts must be >= 1")
+                )
+                return False
             self.fs.ensure_dir(self.store_dir, actor=self.token)
             self.fs.ensure_dir(self.locks_dir, actor=self.token)
             self.fs.mkdir(self.tmp_dir, actor=self.token)
             owner_doc = {
+                "platform": self.identity.platform,
                 "host": self.identity.host,
                 "boot_id": self.identity.boot_id,
                 "pid_namespace": self.identity.pid_namespace,
@@ -1412,21 +2015,33 @@ class DirLockSession:
                 self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
                 return False
             except IoError as err:
-                if not self.bug_mode.skip_post_rename_sync_reconcile:
-                    self._reconcile_own_lock()
-                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
-                return False
+                if self.bug_mode.skip_post_rename_sync_reconcile:
+                    self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                    return False
+                self._pending_io_error = err
+                self.next_step_name = "reconcile_failed_acquire"
+                return True
 
         if self.next_step_name == "sync_locks_dir":
             try:
                 self.fs.sync_dir(self.locks_dir, actor=self.token)
             except IoError as err:
-                if not self.bug_mode.skip_post_rename_sync_reconcile:
-                    self._reconcile_own_lock()
-                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
-                return False
+                if self.bug_mode.skip_post_rename_sync_reconcile:
+                    self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                    return False
+                self._pending_io_error = err
+                self.next_step_name = "reconcile_failed_acquire"
+                return True
             self.held = True
             self._finish(Ack(value=self.token))
+            return False
+
+        if self.next_step_name == "reconcile_failed_acquire":
+            assert self._pending_io_error is not None
+            err = self._pending_io_error
+            self._pending_io_error = None
+            self._reconcile_own_lock()
+            self._finish(ErrorOutcome(err.code, "IoError", str(err)))
             return False
 
         if self.next_step_name == "inspect_stale":
@@ -1434,14 +2049,18 @@ class DirLockSession:
             try:
                 entries = self.fs.listdir(self.lock_dir)
             except FSError:
-                # Lock disappeared between rename and inspect; retry rename.
-                self.next_step_name = "publish_rename"
-                return True
+                # Lock disappeared between rename and inspect; retry within attempt budget.
+                return self._retry_or_timeout("Lock directory disappeared during acquisition")
+            if not entries:
+                # Empty leftover directory; POSIX rename replaces an empty dir on retry.
+                return self._retry_or_timeout("Empty leftover lock directory persisted across retries")
             owner_files = [e for e in entries if OWNER_RE.match(e)]
             if not owner_files:
-                # Empty leftover directory; retry rename (POSIX rename replaces empty dir).
-                self.next_step_name = "publish_rename"
-                return True
+                # Unrecognized non-owner contents inside locks/<name>.lock/; do NOT delete online,
+                # and strictly bound retries against max_attempts!
+                return self._retry_or_timeout(
+                    f"Lock directory contains unrecognized non-owner entries: {entries}"
+                )
             fname = owner_files[0]
             m = OWNER_RE.match(fname)
             assert m is not None
@@ -1449,6 +2068,8 @@ class DirLockSession:
             owner_path = f"{self.lock_dir}/{fname}"
             try:
                 owner_doc = self.fs.read_json(owner_path)
+                if owner_doc.get("token") != stale_tok:
+                    return self._retry_or_timeout("Owner token mismatch in lock directory")
                 stale = is_lock_owner_stale(
                     self.fs,
                     self.procs,
@@ -1458,18 +2079,14 @@ class DirLockSession:
                     bug_mode=self.bug_mode,
                 )
             except FSError:
-                self.next_step_name = "publish_rename"
-                return True
+                return self._retry_or_timeout("Lock owner disappeared during stale inspection")
+            except (CorruptStoreError, IoError):
+                return self._retry_or_timeout("Malformed or unreadable owner file in lock directory")
             if stale:
                 self._observed_stale_token = stale_tok
                 self.next_step_name = "reclaim"
                 return True
-            if self._attempts >= self.max_attempts:
-                self._cleanup_tmp()
-                self._finish(ErrorOutcome("LOCK_TIMEOUT", "LockTimeoutError", "Lock held by active owner"))
-                return False
-            self.next_step_name = "publish_rename"
-            return True
+            return self._retry_or_timeout("Lock held by active owner")
 
         if self.next_step_name == "reclaim":
             stale_tok = self._observed_stale_token
@@ -1481,8 +2098,7 @@ class DirLockSession:
                     self.fs.rename(self.lock_dir, trash_dir, actor=self.token)
                 except FSError:
                     pass
-                self.next_step_name = "publish_rename"
-                return True
+                return self._retry_or_timeout("Lock reclaim exhausted retry budget")
             # Hardened token-scoped compare-and-reclaim:
             try:
                 self.fs.unlink(f"{self.lock_dir}/owner-{stale_tok}.json", actor=self.token)
@@ -1492,8 +2108,7 @@ class DirLockSession:
                 self.fs.rmdir(self.lock_dir, actor=self.token)
             except FSError:
                 pass
-            self.next_step_name = "publish_rename"
-            return True
+            return self._retry_or_timeout("Lock reclaim exhausted retry budget")
 
         raise AssertionError(f"Unknown DirLock step: {self.next_step_name}")
 
@@ -1642,6 +2257,7 @@ class InitSession:
         self._intent_bytes: bytes = b""
         self._gen1_snap: str | None = None
         self._gen1_tmp_manifest: str | None = None
+        self._publisher: ReceiptPublisher | None = None
 
     @property
     def done(self) -> bool:
@@ -1687,6 +2303,16 @@ class InitSession:
                 db = decode_db(self.fs.read_file(data_path))
                 if db["fsqlite_meta"]["store_id"] != desc["store_id"]:
                     raise CorruptStoreError("data.sqlite store_id mismatch")
+                db_schema_version = db.get("user_version")
+                if type(db_schema_version) is not int:
+                    raise CorruptStoreError("Invalid data.sqlite user_version")
+                if (
+                    self.options.schema_version is not None
+                    and db_schema_version > self.options.schema_version
+                ):
+                    raise NewerSchemaError(
+                        f"Store schema_version {db_schema_version} exceeds caller ceiling {self.options.schema_version}"
+                    )
                 if not self.bug_mode.skip_adoption_sync_barriers:
                     self.fs.sync_file(data_path, actor=self.actor_id)
                     self.fs.sync_dir(self.store_dir, actor=self.actor_id)
@@ -1694,13 +2320,23 @@ class InitSession:
                 head, _ = resolve_head(self.fs, self.store_dir)
                 if head < 1:
                     raise CorruptStoreError("Missing committed generation")
-                manifest, _ = verify_snapshot_entry(
+                manifest, db = verify_snapshot_entry(
                     self.fs,
                     self.store_dir,
                     head,
                     expected_store_id=desc["store_id"],
                     expected_blobs_mode=desc["blobs_mode"],
                 )
+                db_schema_version = db.get("user_version")
+                if type(db_schema_version) is not int:
+                    raise CorruptStoreError("Invalid snapshot user_version")
+                if (
+                    self.options.schema_version is not None
+                    and db_schema_version > self.options.schema_version
+                ):
+                    raise NewerSchemaError(
+                        f"Store schema_version {db_schema_version} exceeds caller ceiling {self.options.schema_version}"
+                    )
                 if not self.bug_mode.skip_adoption_sync_barriers:
                     self.fs.sync_file(
                         f"{self.store_dir}/snapshots/{manifest['snapshot']}",
@@ -1709,6 +2345,8 @@ class InitSession:
                     self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
                     self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.actor_id)
                     self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+        except NewerSchemaError as err:
+            return ErrorOutcome(err.code, "NewerSchemaError", str(err))
         except CorruptStoreError as err:
             return ErrorOutcome(err.code, "CorruptStoreError", str(err))
         except IoError as err:
@@ -2100,52 +2738,96 @@ class InitSession:
 
             self._gen1_snap = snap_name
             self._gen1_tmp_manifest = tmp_manifest
-            self.next_step_name = "link_gen1"
+            self._publisher = ReceiptPublisher(
+                self.fs,
+                store_dir=self.store_dir,
+                actor=self.actor_id,
+                target_version=1,
+                attempt_id=self.generated_attempt_id,
+                store_id=intent["store_id"],
+                snap_name=snap_name,
+                tmp_manifest_path=tmp_manifest,
+                parent_version=None,
+                parent_snapshot=None,
+                unlink_own_snapshot_on_eexist_blindly=self.bug_mode.unlink_gen1_snapshot_on_eexist_blindly,
+            )
+            self.next_step_name = self._publisher.next_step_name
             return True
 
-        if self.next_step_name == "link_gen1":
+        if self._publisher is not None:
             assert self._intent is not None
-            assert self._gen1_snap is not None
-            assert self._gen1_tmp_manifest is not None
-            gen1_manifest = f"{self.store_dir}/commits/{gen_str(1)}.json"
-            try:
-                self.fs.link(self._gen1_tmp_manifest, gen1_manifest, actor=self.actor_id)
-            except FSError as err:
-                if err.code == "EEXIST":
-                    return self._reconcile_gen1_conflict(gen1_manifest)
-                self._release_lock()
-                self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
-                return False
-            except IoError as err:
-                if err.errno in ("ETIMEDOUT", "EIO", "ESTALE"):
-                    return self._reconcile_gen1_conflict(gen1_manifest)
-                self._release_lock()
-                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
-                return False
-            self.next_step_name = "sync_gen1_commits"
-            return True
-
-        if self.next_step_name == "sync_gen1_commits":
-            assert self._gen1_tmp_manifest is not None
-            try:
-                self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.actor_id)
-            except IoError as err:
-                # Preserve ALL files and raise CommitOutcomeUnknownError.
-                self._release_lock()
-                self._finish(
-                    OutcomeUnknown(
-                        attempt_id=self.generated_attempt_id,
-                        version=1,
-                        reason=str(err),
+            self._publisher.step()
+            if not self._publisher.done:
+                self.next_step_name = self._publisher.next_step_name
+                return True
+            pub = self._publisher
+            self._publisher = None
+            if pub.result == "committed":
+                if pub.won_via_reconcile:
+                    try:
+                        verify_snapshot_entry(
+                            self.fs,
+                            self.store_dir,
+                            1,
+                            expected_store_id=self._intent["store_id"],
+                            expected_blobs_mode=self._intent["blobs_mode"],
+                        )
+                        self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
+                    except (CorruptStoreError, IoError) as err:
+                        self._release_lock()
+                        self._finish(
+                            OutcomeUnknown(
+                                attempt_id=self.generated_attempt_id,
+                                version=1,
+                                reason=str(err),
+                            )
+                        )
+                        return False
+                self.next_step_name = "publish_descriptor"
+                return True
+            if pub.result == "blind_eexist_bug":
+                self.next_step_name = "publish_descriptor"
+                return True
+            if pub.result == "foreign_win":
+                if self.fs.is_file(desc_path):
+                    self._release_lock()
+                    self._finish(self._adopt_existing_store())
+                    return False
+                if self.mode == "init":
+                    self._release_lock()
+                    self._finish(
+                        ErrorOutcome(
+                            "STORE_ALREADY_EXISTS",
+                            "StoreAlreadyExistsError",
+                            "Gen-1 already committed by another initializer",
+                        )
                     )
-                )
-                return False
-            try:
-                self.fs.unlink(self._gen1_tmp_manifest, actor=self.actor_id)
-            except FSError:
-                pass
-            self.next_step_name = "publish_descriptor"
-            return True
+                    return False
+                try:
+                    win_manifest, _ = verify_snapshot_entry(
+                        self.fs,
+                        self.store_dir,
+                        1,
+                        expected_store_id=self._intent["store_id"],
+                        expected_blobs_mode=self._intent["blobs_mode"],
+                        expected_schema_version=self._intent["schema_version"],
+                    )
+                    self.fs.sync_file(
+                        f"{self.store_dir}/snapshots/{win_manifest['snapshot']}",
+                        actor=self.actor_id,
+                    )
+                    self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
+                    self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.actor_id)
+                except (CorruptStoreError, IoError) as err:
+                    self._release_lock()
+                    self._finish(ErrorOutcome(err.code, type(err).__name__, str(err)))
+                    return False
+                self.next_step_name = "publish_descriptor"
+                return True
+            assert pub.outcome is not None
+            self._release_lock()
+            self._finish(pub.outcome)
+            return False
 
         if self.next_step_name == "publish_descriptor":
             assert self._intent is not None
@@ -2218,126 +2900,6 @@ class InitSession:
 
         raise AssertionError(f"Unknown Init step: {self.next_step_name}")
 
-    def _reconcile_gen1_conflict(self, gen1_manifest: str) -> bool:
-        """D1 reconciliation on EEXIST or ambiguous error linking gen-1 manifest."""
-        assert self._intent is not None
-        assert self._gen1_snap is not None
-        assert self._gen1_tmp_manifest is not None
-
-        if self.bug_mode.unlink_gen1_snapshot_on_eexist_blindly:
-            # BUGGY: deletes own snapshot BEFORE inspecting commits/000000000001.json!
-            try:
-                self.fs.unlink(f"{self.store_dir}/snapshots/{self._gen1_snap}", actor=self.actor_id)
-                self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
-            except FSError:
-                pass
-            self.next_step_name = "publish_descriptor"
-            return True
-
-        try:
-            if not self.fs.is_file(gen1_manifest):
-                raise CorruptStoreError("Gen-1 manifest missing after ambiguous link error")
-            manifest = self.fs.read_json(gen1_manifest)
-        except (CorruptStoreError, IoError) as err:
-            # Preserve ALL files on unreadable/missing receipt!
-            self._release_lock()
-            self._finish(
-                OutcomeUnknown(
-                    attempt_id=self.generated_attempt_id,
-                    version=1,
-                    reason=str(err),
-                )
-            )
-            return False
-
-        # Own attempt won!
-        if (
-            manifest.get("attempt_id") == self.generated_attempt_id
-            and manifest.get("snapshot") == self._gen1_snap
-            and manifest.get("store_id") == self._intent["store_id"]
-        ):
-            try:
-                verify_snapshot_entry(
-                    self.fs,
-                    self.store_dir,
-                    1,
-                    expected_store_id=self._intent["store_id"],
-                    expected_blobs_mode=self._intent["blobs_mode"],
-                )
-                self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
-            except (CorruptStoreError, IoError) as err:
-                self._release_lock()
-                self._finish(
-                    OutcomeUnknown(
-                        attempt_id=self.generated_attempt_id,
-                        version=1,
-                        reason=str(err),
-                    )
-                )
-                return False
-            self.next_step_name = "sync_gen1_commits"
-            return True
-
-        # Proven other attempt won.
-        if isinstance(manifest.get("attempt_id"), str) and manifest["attempt_id"] != self.generated_attempt_id:
-            try:
-                self.fs.unlink(self._gen1_tmp_manifest, actor=self.actor_id)
-            except FSError:
-                pass
-            if self._gen1_snap != manifest.get("snapshot"):
-                try:
-                    self.fs.unlink(
-                        f"{self.store_dir}/snapshots/{self._gen1_snap}", actor=self.actor_id
-                    )
-                except FSError:
-                    pass
-            if self.fs.is_file(f"{self.store_dir}/fsqlite.json"):
-                self._release_lock()
-                self._finish(self._adopt_existing_store())
-                return False
-            if self.mode == "init":
-                self._release_lock()
-                self._finish(
-                    ErrorOutcome(
-                        "STORE_ALREADY_EXISTS",
-                        "StoreAlreadyExistsError",
-                        "Gen-1 already committed by another initializer",
-                    )
-                )
-                return False
-            try:
-                win_manifest, _ = verify_snapshot_entry(
-                    self.fs,
-                    self.store_dir,
-                    1,
-                    expected_store_id=self._intent["store_id"],
-                    expected_blobs_mode=self._intent["blobs_mode"],
-                    expected_schema_version=self._intent["schema_version"],
-                )
-                self.fs.sync_file(
-                    f"{self.store_dir}/snapshots/{win_manifest['snapshot']}",
-                    actor=self.actor_id,
-                )
-                self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
-                self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.actor_id)
-            except (CorruptStoreError, IoError) as err:
-                self._release_lock()
-                self._finish(ErrorOutcome(err.code, type(err).__name__, str(err)))
-                return False
-            self.next_step_name = "publish_descriptor"
-            return True
-
-        # Inconsistent receipt -> preserve all files.
-        self._release_lock()
-        self._finish(
-            OutcomeUnknown(
-                attempt_id=self.generated_attempt_id,
-                version=1,
-                reason="Inconsistent gen-1 receipt",
-            )
-        )
-        return False
-
     def run(self) -> Outcome:
         while not self.done:
             self.step()
@@ -2395,6 +2957,7 @@ class SnapshotFaultMode:
     """Negative-test bug flags for Model 2."""
 
     naive_unlink_and_retry_if_head_advanced: bool = False
+    skip_predecessor_sync_dir: bool = False
 
 
 def bootstrap_snapshot_store(
@@ -2494,6 +3057,7 @@ class SnapshotCounterWriter:
         self._snap_name = ""
         self._tmp_manifest = ""
         self._store_id = ""
+        self._publisher: ReceiptPublisher | None = None
 
     @property
     def done(self) -> bool:
@@ -2506,6 +3070,29 @@ class SnapshotCounterWriter:
 
     def step(self) -> bool:
         if self.done:
+            return False
+
+        if self._publisher is not None:
+            self._publisher.step()
+            if not self._publisher.done:
+                self.next_step_name = self._publisher.next_step_name
+                return True
+            pub = self._publisher
+            self._publisher = None
+            if pub.result == "committed":
+                self._finish(Ack(version=self._target_version, value=self._attempt_id))
+                return False
+            if pub.result == "naive_rollback_bug":
+                self.next_step_name = "resolve_base"
+                return True
+            if pub.result == "foreign_win":
+                if self.retryable and self._attempt_seq <= self.max_retries:
+                    self.next_step_name = "resolve_base"
+                    return True
+                self._finish(Conflict("CAS race lost"))
+                return False
+            assert pub.outcome is not None
+            self._finish(pub.outcome)
             return False
 
         if self.next_step_name == "resolve_base":
@@ -2564,106 +3151,24 @@ class SnapshotCounterWriter:
             self._tmp_manifest = f"{self.store_dir}/commits/.tmp-{self._attempt_id}.json"
             self.fs.write_json(self._tmp_manifest, manifest_doc, excl=True, actor=self.writer_id)
             self.fs.sync_file(self._tmp_manifest, actor=self.writer_id)
-            self.next_step_name = "link_commit"
+            self._publisher = ReceiptPublisher(
+                self.fs,
+                store_dir=self.store_dir,
+                actor=self.writer_id,
+                target_version=self._target_version,
+                attempt_id=self._attempt_id,
+                store_id=self._store_id,
+                snap_name=self._snap_name,
+                tmp_manifest_path=self._tmp_manifest,
+                parent_version=self._base_manifest["version"],
+                parent_snapshot=self._base_manifest["snapshot"],
+                skip_parent_commits_sync=self.bug_mode.skip_predecessor_sync_dir,
+                naive_unlink_and_retry_if_head_advanced=self.bug_mode.naive_unlink_and_retry_if_head_advanced,
+            )
+            self.next_step_name = self._publisher.next_step_name
             return True
-
-        if self.next_step_name == "link_commit":
-            dest = f"{self.store_dir}/commits/{gen_str(self._target_version)}.json"
-            try:
-                self.fs.link(self._tmp_manifest, dest, actor=self.writer_id)
-            except FSError as err:
-                if err.code == "EEXIST":
-                    return self._reconcile_commit(dest)
-                self._cleanup_loser_files()
-                self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
-                return False
-            except IoError as err:
-                if err.errno in ("EOPNOTSUPP", "ENOSYS", "EXDEV"):
-                    self._cleanup_loser_files()
-                    self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
-                    return False
-                if err.errno in ("ETIMEDOUT", "EIO", "ESTALE"):
-                    return self._reconcile_commit(dest)
-                self._finish(
-                    OutcomeUnknown(self._attempt_id, self._target_version, str(err))
-                )
-                return False
-            self.next_step_name = "sync_commit_dir"
-            return True
-
-        if self.next_step_name == "sync_commit_dir":
-            if self.bug_mode.naive_unlink_and_retry_if_head_advanced:
-                # BUGGY (A1 counterexample): if head already advanced past target_version,
-                # unlink our own published slot and retry!
-                head, _ = resolve_head(self.fs, self.store_dir)
-                if head > self._target_version:
-                    dest = f"{self.store_dir}/commits/{gen_str(self._target_version)}.json"
-                    try:
-                        self.fs.unlink(dest, actor=self.writer_id)
-                    except FSError:
-                        pass
-                    self._cleanup_loser_files()
-                    self.next_step_name = "resolve_base"
-                    return True
-            try:
-                self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.writer_id)
-            except IoError as err:
-                # Preserve ALL files (receipt + snapshot + tmp) and report OutcomeUnknown!
-                self._finish(
-                    OutcomeUnknown(self._attempt_id, self._target_version, str(err))
-                )
-                return False
-            try:
-                self.fs.unlink(self._tmp_manifest, actor=self.writer_id)
-            except FSError:
-                pass
-            self._finish(Ack(version=self._target_version, value=self._attempt_id))
-            return False
 
         raise AssertionError(f"Unknown SnapshotCounterWriter step: {self.next_step_name}")
-
-    def _cleanup_loser_files(self) -> None:
-        try:
-            self.fs.unlink(self._tmp_manifest, actor=self.writer_id)
-        except FSError:
-            pass
-        try:
-            self.fs.unlink(f"{self.store_dir}/snapshots/{self._snap_name}", actor=self.writer_id)
-        except FSError:
-            pass
-
-    def _reconcile_commit(self, dest: str) -> bool:
-        try:
-            if not self.fs.is_file(dest):
-                raise CorruptStoreError("Target commit missing after ambiguous link error")
-            manifest = self.fs.read_json(dest)
-        except (CorruptStoreError, IoError) as err:
-            # Indeterminate -> preserve ALL files!
-            self._finish(OutcomeUnknown(self._attempt_id, self._target_version, str(err)))
-            return False
-
-        if (
-            manifest.get("attempt_id") == self._attempt_id
-            and manifest.get("snapshot") == self._snap_name
-            and manifest.get("store_id") == self._store_id
-        ):
-            # Own attempt won (lost link reply / own EEXIST)!
-            self.next_step_name = "sync_commit_dir"
-            return True
-
-        if isinstance(manifest.get("attempt_id"), str) and manifest["attempt_id"] != self._attempt_id:
-            # Proven loser: unlink ONLY our own staging/snapshot files.
-            self._cleanup_loser_files()
-            if self.retryable and self._attempt_seq <= self.max_retries:
-                self.next_step_name = "resolve_base"
-                return True
-            self._finish(Conflict("CAS race lost"))
-            return False
-
-        self._finish(
-            OutcomeUnknown(self._attempt_id, self._target_version, "Inconsistent manifest")
-        )
-        return False
 
     def run(self) -> Outcome:
         while not self.done:
@@ -2677,9 +3182,10 @@ def assert_snapshot_store_invariants(
     *,
     store_dir: str = "/store",
     acked_versions: set[int] | None = None,
+    acked_attempts: dict[int, str] | None = None,
     allow_reclaimed_historical: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """Verify gap-free commits/1..H, checksums, parent chains, and acked durability."""
+    """Verify gap-free commits/1..H, strict receipt schema, checksums, parent chains, and acked identities."""
     desc = fs.read_json(f"{store_dir}/fsqlite.json")
     sid = desc["store_id"]
     head, _ = resolve_head(fs, store_dir)
@@ -2689,23 +3195,29 @@ def assert_snapshot_store_invariants(
         for v in acked_versions:
             if v > head:
                 raise AssertionError(f"Acknowledged version {v} vanished (head={head})")
+    if acked_attempts:
+        for v in acked_attempts:
+            if v > head:
+                raise AssertionError(f"Acknowledged version {v} vanished (head={head})")
     prev_snap: str | None = None
     head_db: dict[str, Any] = {}
     for v in range(1, head + 1):
         mpath = f"{store_dir}/commits/{gen_str(v)}.json"
         if not fs.is_file(mpath):
             raise AssertionError(f"Gap-free receipt invariant violated: missing {mpath}")
-        manifest = fs.read_json(mpath)
-        if manifest.get("version") != v or manifest.get("store_id") != sid:
-            raise AssertionError(f"Invalid manifest at gen {v}: {manifest}")
-        if v == 1:
-            if manifest.get("parent_snapshot") is not None:
-                raise AssertionError("Gen-1 parent_snapshot must be null")
-        else:
-            if manifest.get("parent_snapshot") != prev_snap:
+        manifest = validate_commit_receipt(
+            fs.read_json(mpath),
+            expected_version=v,
+            expected_store_id=sid,
+            expected_parent_snapshot=prev_snap,
+            check_parent_snapshot=True,
+        )
+        if acked_attempts and v in acked_attempts:
+            expected_att = acked_attempts[v]
+            if manifest["attempt_id"] != expected_att:
                 raise AssertionError(
-                    f"Broken parent_snapshot chain at gen {v}: "
-                    f"{manifest.get('parent_snapshot')} != {prev_snap}"
+                    f"Acknowledged attempt mismatch at gen {v}: "
+                    f"{manifest['attempt_id']!r} != {expected_att!r}"
                 )
         snap_path = f"{store_dir}/snapshots/{manifest['snapshot']}"
         if v == head or not allow_reclaimed_historical or fs.is_file(snap_path):
@@ -2786,12 +3298,16 @@ class InboxDrainerSession:
         drainer_id: str,
         *,
         max_batch: int = 1000,
+        retryable: bool = True,
+        max_retries: int = 6,
         store_dir: str = "/store",
         bug_mode: InboxFaultMode | None = None,
     ) -> None:
         self.fs = fs
         self.drainer_id = drainer_id
         self.max_batch = max_batch
+        self.retryable = retryable
+        self.max_retries = max_retries
         self.store_dir = store_dir
         self.bug_mode = bug_mode or InboxFaultMode()
 
@@ -2807,6 +3323,7 @@ class InboxDrainerSession:
         self._new_ids: list[str] = []
         self._snap_name = ""
         self._tmp_manifest = ""
+        self._publisher: ReceiptPublisher | None = None
 
     @property
     def done(self) -> bool:
@@ -2821,6 +3338,28 @@ class InboxDrainerSession:
         if self.done:
             return False
 
+        if self._publisher is not None:
+            self._publisher.step()
+            if not self._publisher.done:
+                self.next_step_name = self._publisher.next_step_name
+                return True
+            pub = self._publisher
+            self._publisher = None
+            if pub.result == "committed":
+                self.next_step_name = "post_unlink_inbox"
+                return True
+            if pub.result == "foreign_win":
+                # Proven loser: ALL inbox/ files remain intact!
+                if self.retryable and self._attempt_seq <= self.max_retries:
+                    self.next_step_name = "scan"
+                    return True
+                self._finish(Conflict("CAS race lost"))
+                return False
+            # Indeterminate or I/O error: preserve ALL inbox/ files & staging artifacts!
+            assert pub.outcome is not None
+            self._finish(pub.outcome)
+            return False
+
         if self.next_step_name == "scan":
             pending = list_pending_envelopes(self.fs, self.store_dir)[: self.max_batch]
             if not pending:
@@ -2829,28 +3368,29 @@ class InboxDrainerSession:
             try:
                 desc = self.fs.read_json(f"{self.store_dir}/fsqlite.json")
                 self._store_id = desc["store_id"]
-                head, manifest = resolve_head(
+                head, raw_manifest = resolve_head(
                     self.fs, self.store_dir, freshness="read_latest"
                 )
-                if head < 1 or manifest is None:
+                if head < 1 or raw_manifest is None:
                     raise CorruptStoreError("Missing HEAD commit manifest")
-                if manifest.get("version") != head or manifest.get("store_id") != self._store_id:
-                    raise CorruptStoreError("HEAD commit manifest metadata mismatch")
-                snap_name = manifest.get("snapshot")
-                if not isinstance(snap_name, str) or not SNAP_RE.match(snap_name):
-                    raise CorruptStoreError("Invalid snapshot filename in HEAD manifest")
+                manifest = validate_commit_receipt(
+                    raw_manifest,
+                    expected_version=head,
+                    expected_store_id=self._store_id,
+                )
+                snap_name = manifest["snapshot"]
                 snap_path = f"{self.store_dir}/snapshots/{snap_name}"
                 if not self.fs.is_file(snap_path):
                     raise CorruptStoreError(f"Missing snapshot payload {snap_path}")
                 # E5: Read exact observed snapshot once and verify byte length + SHA-256
                 # against THIS SAME commits/<H>.json receipt before trusting fsqlite_inbox_applied!
                 raw = self.fs.read_file(snap_path)
-                if len(raw) != manifest.get("bytes"):
+                if len(raw) != manifest["bytes"]:
                     raise CorruptStoreError(
                         f"Snapshot byte length mismatch for {snap_path}: "
-                        f"{len(raw)} != {manifest.get('bytes')}"
+                        f"{len(raw)} != {manifest['bytes']}"
                     )
-                sha_matches = sha256_hex(raw) == manifest.get("sha256")
+                sha_matches = sha256_hex(raw) == manifest["sha256"]
                 db = decode_db(raw)
                 meta = db.get("fsqlite_meta", {})
                 if (
@@ -2858,9 +3398,10 @@ class InboxDrainerSession:
                     or meta.get("engine") != "snapshot"
                     or meta.get("store_id") != self._store_id
                     or meta.get("blobs_mode") != desc["blobs_mode"]
-                    or db.get("user_version") != manifest.get("schema_version")
+                    or db.get("user_version") != manifest["schema_version"]
                 ):
                     raise CorruptStoreError("Snapshot fsqlite_meta or schema_version mismatch")
+                applied_map = _get_inbox_applied_map(db)
             except (CorruptStoreError, IoError) as err:
                 # Preserve ALL inbox/ files on any verification or I/O error!
                 self._finish(ErrorOutcome(err.code, type(err).__name__, str(err)))
@@ -2869,8 +3410,7 @@ class InboxDrainerSession:
             self._base_manifest = manifest
             self._base_db = db
             self._batch_ids = pending
-            applied_set = set(db["fsqlite_inbox_applied"])
-            self._new_ids = [eid for eid in pending if eid not in applied_set]
+            self._new_ids = [eid for eid in pending if eid not in applied_map]
             if not self._new_ids:
                 # E5: Fast-path idempotent unlink MUST verify observed snapshot SHA-256
                 # against the same commits/<H>.json receipt before trusting fsqlite_inbox_applied!
@@ -2935,12 +3475,13 @@ class InboxDrainerSession:
 
         if self.next_step_name == "stage_commit":
             new_db = json.loads(json.dumps(self._base_db))
-            applied_set = set(new_db["fsqlite_inbox_applied"])
+            applied_map = _get_inbox_applied_map(new_db)
+            now_ms = self.fs.fs_now_ms()
             for eid in self._new_ids:
-                if eid not in applied_set:
+                if eid not in applied_map:
                     new_db["applied_events"].append(eid)
-                    applied_set.add(eid)
-            new_db["fsqlite_inbox_applied"] = sorted(applied_set)
+                    applied_map[eid] = now_ms
+            new_db["fsqlite_inbox_applied"] = dict(sorted(applied_map.items()))
             payload = encode_db(new_db)
 
             self._snap_name = f"{gen_str(self._target_version)}-{self._attempt_id}.sqlite"
@@ -2966,62 +3507,20 @@ class InboxDrainerSession:
             self._tmp_manifest = f"{self.store_dir}/commits/.tmp-{self._attempt_id}.json"
             self.fs.write_json(self._tmp_manifest, manifest_doc, excl=True, actor=self.drainer_id)
             self.fs.sync_file(self._tmp_manifest, actor=self.drainer_id)
-            self.next_step_name = "link_commit"
-            return True
-
-        if self.next_step_name == "link_commit":
-            dest = f"{self.store_dir}/commits/{gen_str(self._target_version)}.json"
-            try:
-                self.fs.link(self._tmp_manifest, dest, actor=self.drainer_id)
-            except FSError as err:
-                if err.code == "EEXIST":
-                    manifest = self.fs.read_json(dest)
-                    if manifest.get("attempt_id") == self._attempt_id:
-                        self.next_step_name = (
-                            "post_unlink_inbox"
-                            if self.bug_mode.skip_sync_commits_before_post_unlink
-                            else "sync_commit_dir"
-                        )
-                        return True
-                    # Lost race: preserve ALL inbox files, clean only own staging files, retry!
-                    try:
-                        self.fs.unlink(self._tmp_manifest, actor=self.drainer_id)
-                    except FSError:
-                        pass
-                    try:
-                        self.fs.unlink(
-                            f"{self.store_dir}/snapshots/{self._snap_name}",
-                            actor=self.drainer_id,
-                        )
-                    except FSError:
-                        pass
-                    self.next_step_name = "scan"
-                    return True
-                self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
-                return False
-            except IoError as err:
-                # Preserve ALL inbox files!
-                self._finish(OutcomeUnknown(self._attempt_id, self._target_version, str(err)))
-                return False
-            self.next_step_name = (
-                "post_unlink_inbox"
-                if self.bug_mode.skip_sync_commits_before_post_unlink
-                else "sync_commit_dir"
+            self._publisher = ReceiptPublisher(
+                self.fs,
+                store_dir=self.store_dir,
+                actor=self.drainer_id,
+                target_version=self._target_version,
+                attempt_id=self._attempt_id,
+                store_id=self._store_id,
+                snap_name=self._snap_name,
+                tmp_manifest_path=self._tmp_manifest,
+                parent_version=self._base_manifest["version"],
+                parent_snapshot=self._base_manifest["snapshot"],
+                skip_post_link_sync_dir=self.bug_mode.skip_sync_commits_before_post_unlink,
             )
-            return True
-
-        if self.next_step_name == "sync_commit_dir":
-            try:
-                self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.drainer_id)
-            except IoError as err:
-                # Preserve ALL inbox files and commit files!
-                self._finish(OutcomeUnknown(self._attempt_id, self._target_version, str(err)))
-                return False
-            try:
-                self.fs.unlink(self._tmp_manifest, actor=self.drainer_id)
-            except FSError:
-                pass
-            self.next_step_name = "post_unlink_inbox"
+            self.next_step_name = self._publisher.next_step_name
             return True
 
         if self.next_step_name == "post_unlink_inbox":
@@ -3057,7 +3556,13 @@ class InboxDrainerSession:
 
 
 class InboxPrunerSession:
-    """Steppable pruner for fsqlite_inbox_applied (C1 third crash cut)."""
+    """Steppable pruner for fsqlite_inbox_applied (C1 third crash cut & A5 replay window).
+
+    By default ``replay_window_ms=None`` retains all applied IDs indefinitely (unbounded
+    replay safety). When an explicit ``replay_window_ms >= 0`` is configured, an applied
+    ID may be pruned ONLY after BOTH durable ``inbox/`` absence (``sync_dir("inbox")``)
+    AND ``now_ms - applied_at_ms >= replay_window_ms``.
+    """
 
     def __init__(
         self,
@@ -3065,17 +3570,31 @@ class InboxPrunerSession:
         pruner_id: str,
         prune_ids: list[str],
         *,
+        replay_window_ms: int | None = None,
+        retryable: bool = True,
+        max_retries: int = 6,
         store_dir: str = "/store",
         bug_mode: InboxFaultMode | None = None,
     ) -> None:
         self.fs = fs
         self.pruner_id = pruner_id
         self.prune_ids = list(prune_ids)
+        self.replay_window_ms = replay_window_ms
+        self.retryable = retryable
+        self.max_retries = max_retries
         self.store_dir = store_dir
         self.bug_mode = bug_mode or InboxFaultMode()
+
         self.next_step_name = "check_absence"
         self.outcome: Outcome | None = None
         self._eligible: list[str] = []
+        self._pruned_ids: list[str] = []
+        self._attempt_seq = 0
+        self._attempt_id = ""
+        self._target_version = 0
+        self._snap_name = ""
+        self._tmp_manifest = ""
+        self._publisher: ReceiptPublisher | None = None
 
     @property
     def done(self) -> bool:
@@ -3090,56 +3609,136 @@ class InboxPrunerSession:
         if self.done:
             return False
 
+        if self._publisher is not None:
+            self._publisher.step()
+            if not self._publisher.done:
+                self.next_step_name = self._publisher.next_step_name
+                return True
+            pub = self._publisher
+            self._publisher = None
+            if pub.result == "committed":
+                self._finish(Ack(version=self._target_version, value={"pruned": list(self._pruned_ids)}))
+                return False
+            if pub.result == "foreign_win":
+                if self.retryable and self._attempt_seq <= self.max_retries:
+                    self.next_step_name = "check_absence"
+                    return True
+                self._finish(Conflict("CAS race lost"))
+                return False
+            assert pub.outcome is not None
+            self._finish(pub.outcome)
+            return False
+
         if self.next_step_name == "check_absence":
+            if self.replay_window_ms is None:
+                # Default: unbounded retention (never prune without an explicit replay window).
+                self._finish(Ack(value={"pruned": []}))
+                return False
+            if self.replay_window_ms < 0:
+                self._finish(
+                    ErrorOutcome(
+                        "INVALID_ARGUMENT",
+                        "InvalidArgumentError",
+                        "replay_window_ms must be >= 0",
+                    )
+                )
+                return False
+            try:
+                desc = self.fs.read_json(f"{self.store_dir}/fsqlite.json")
+                head, _ = resolve_head(self.fs, self.store_dir)
+                if head < 1:
+                    raise CorruptStoreError("Missing HEAD generation")
+                _, db = verify_snapshot_entry(
+                    self.fs,
+                    self.store_dir,
+                    head,
+                    expected_store_id=desc["store_id"],
+                    expected_blobs_mode=desc["blobs_mode"],
+                )
+                applied_map = _get_inbox_applied_map(db)
+            except (CorruptStoreError, IoError) as err:
+                self._finish(ErrorOutcome(err.code, type(err).__name__, str(err)))
+                return False
+
+            now_ms = self.fs.fs_now_ms()
             self._eligible = [
                 eid
                 for eid in self.prune_ids
-                if not self.fs.is_file(f"{self.store_dir}/inbox/{eid}.json")
+                if eid in applied_map
+                and (now_ms - applied_map[eid]) >= self.replay_window_ms
+                and not self.fs.is_file(f"{self.store_dir}/inbox/{eid}.json")
             ]
             if not self._eligible:
                 self._finish(Ack(value={"pruned": []}))
                 return False
             self.next_step_name = (
-                "commit_prune"
+                "stage_prune"
                 if self.bug_mode.skip_sync_inbox_before_prune
                 else "sync_inbox_absence"
             )
             return True
 
         if self.next_step_name == "sync_inbox_absence":
-            self.fs.sync_dir(f"{self.store_dir}/inbox", actor=self.pruner_id)
-            self.next_step_name = "commit_prune"
+            try:
+                self.fs.sync_dir(f"{self.store_dir}/inbox", actor=self.pruner_id)
+            except IoError as err:
+                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                return False
+            self.next_step_name = "stage_prune"
             return True
 
-        if self.next_step_name == "commit_prune":
-            desc = self.fs.read_json(f"{self.store_dir}/fsqlite.json")
-            head, _ = resolve_head(self.fs, self.store_dir)
-            manifest, db = verify_snapshot_entry(
-                self.fs,
-                self.store_dir,
-                head,
-                expected_store_id=desc["store_id"],
-                expected_blobs_mode=desc["blobs_mode"],
-            )
-            new_db = json.loads(json.dumps(db))
-            new_db["fsqlite_inbox_applied"] = [
-                eid for eid in new_db["fsqlite_inbox_applied"] if eid not in self._eligible
+        if self.next_step_name == "stage_prune":
+            assert self.replay_window_ms is not None
+            try:
+                desc = self.fs.read_json(f"{self.store_dir}/fsqlite.json")
+                head, _ = resolve_head(self.fs, self.store_dir)
+                if head < 1:
+                    raise CorruptStoreError("Missing HEAD generation")
+                manifest, db = verify_snapshot_entry(
+                    self.fs,
+                    self.store_dir,
+                    head,
+                    expected_store_id=desc["store_id"],
+                    expected_blobs_mode=desc["blobs_mode"],
+                )
+                applied_map = _get_inbox_applied_map(db)
+            except (CorruptStoreError, IoError) as err:
+                self._finish(ErrorOutcome(err.code, type(err).__name__, str(err)))
+                return False
+
+            now_ms = self.fs.fs_now_ms()
+            to_prune = [
+                eid
+                for eid in self._eligible
+                if eid in applied_map
+                and (now_ms - applied_map[eid]) >= self.replay_window_ms
+                and not self.fs.is_file(f"{self.store_dir}/inbox/{eid}.json")
             ]
+            if not to_prune:
+                self._finish(Ack(value={"pruned": []}))
+                return False
+
+            new_db = json.loads(json.dumps(db))
+            for eid in to_prune:
+                applied_map.pop(eid, None)
+            new_db["fsqlite_inbox_applied"] = dict(sorted(applied_map.items()))
             payload = encode_db(new_db)
-            target = head + 1
-            att = f"{self.pruner_id}-prune-{target}"
-            snap_name = f"{gen_str(target)}-{att}.sqlite"
-            tmp_snap = f"{self.store_dir}/snapshots/.tmp-{att}.sqlite"
-            final_snap = f"{self.store_dir}/snapshots/{snap_name}"
+            self._target_version = head + 1
+            self._attempt_seq += 1
+            self._attempt_id = f"{self.pruner_id}-prune-a{self._attempt_seq}"
+            self._pruned_ids = to_prune
+            self._snap_name = f"{gen_str(self._target_version)}-{self._attempt_id}.sqlite"
+            tmp_snap = f"{self.store_dir}/snapshots/.tmp-{self._attempt_id}.sqlite"
+            final_snap = f"{self.store_dir}/snapshots/{self._snap_name}"
             self.fs.write_file(tmp_snap, payload, excl=True, actor=self.pruner_id)
             self.fs.sync_file(tmp_snap, actor=self.pruner_id)
             self.fs.rename(tmp_snap, final_snap, actor=self.pruner_id)
             self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.pruner_id)
 
             mdoc = {
-                "version": target,
-                "attempt_id": att,
-                "snapshot": snap_name,
+                "version": self._target_version,
+                "attempt_id": self._attempt_id,
+                "snapshot": self._snap_name,
                 "parent_snapshot": manifest["snapshot"],
                 "store_id": desc["store_id"],
                 "schema_version": new_db["user_version"],
@@ -3148,14 +3747,23 @@ class InboxPrunerSession:
                 "created_at": "2026-12-20T00:00:00.000Z",
                 "writer_id": self.pruner_id,
             }
-            tmp_m = f"{self.store_dir}/commits/.tmp-{att}.json"
-            self.fs.write_json(tmp_m, mdoc, excl=True, actor=self.pruner_id)
-            self.fs.sync_file(tmp_m, actor=self.pruner_id)
-            self.fs.link(tmp_m, f"{self.store_dir}/commits/{gen_str(target)}.json", actor=self.pruner_id)
-            self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.pruner_id)
-            self.fs.unlink(tmp_m, actor=self.pruner_id)
-            self._finish(Ack(version=target, value={"pruned": list(self._eligible)}))
-            return False
+            self._tmp_manifest = f"{self.store_dir}/commits/.tmp-{self._attempt_id}.json"
+            self.fs.write_json(self._tmp_manifest, mdoc, excl=True, actor=self.pruner_id)
+            self.fs.sync_file(self._tmp_manifest, actor=self.pruner_id)
+            self._publisher = ReceiptPublisher(
+                self.fs,
+                store_dir=self.store_dir,
+                actor=self.pruner_id,
+                target_version=self._target_version,
+                attempt_id=self._attempt_id,
+                store_id=desc["store_id"],
+                snap_name=self._snap_name,
+                tmp_manifest_path=self._tmp_manifest,
+                parent_version=manifest["version"],
+                parent_snapshot=manifest["snapshot"],
+            )
+            self.next_step_name = self._publisher.next_step_name
+            return True
 
         raise AssertionError(f"Unknown InboxPruner step: {self.next_step_name}")
 
@@ -3232,6 +3840,8 @@ class CasBlobWriterSession:
         writer_id: str,
         blob_bytes: bytes,
         *,
+        retryable: bool = True,
+        max_retries: int = 6,
         store_dir: str = "/store",
         bug_mode: CasBlobFaultMode | None = None,
     ) -> None:
@@ -3240,6 +3850,8 @@ class CasBlobWriterSession:
         self.blob_bytes = blob_bytes
         self.digest = sha256_hex(blob_bytes)
         self.shard = self.digest[:2]
+        self.retryable = retryable
+        self.max_retries = max_retries
         self.store_dir = store_dir
         self.bug_mode = bug_mode or CasBlobFaultMode()
 
@@ -3251,6 +3863,12 @@ class CasBlobWriterSession:
         self.next_step_name = "stage_blob"
         self.outcome: Outcome | None = None
         self._dedup_hit = False
+        self._attempt_seq = 0
+        self._attempt_id = ""
+        self._target_version = 0
+        self._snap_name = ""
+        self._tmp_manifest = ""
+        self._publisher: ReceiptPublisher | None = None
 
     @property
     def done(self) -> bool:
@@ -3263,6 +3881,36 @@ class CasBlobWriterSession:
 
     def step(self) -> bool:
         if self.done:
+            return False
+
+        if self._publisher is not None:
+            self._publisher.step()
+            if not self._publisher.done:
+                self.next_step_name = self._publisher.next_step_name
+                return True
+            pub = self._publisher
+            self._publisher = None
+            if pub.result == "committed":
+                # Retain blobs/.tmp until AFTER pointer commit succeeds!
+                try:
+                    self.fs.unlink(self.tmp_blob, actor=self.writer_id)
+                except FSError:
+                    pass
+                self._finish(Ack(version=self._target_version, value=self.digest))
+                return False
+            if pub.result == "foreign_win":
+                if self.retryable and self._attempt_seq <= self.max_retries:
+                    self.next_step_name = "stage_pointer_commit"
+                    return True
+                try:
+                    self.fs.unlink(self.tmp_blob, actor=self.writer_id)
+                except FSError:
+                    pass
+                self._finish(Conflict("CAS race lost"))
+                return False
+            # Indeterminate or I/O error: preserve blobs/.tmp and all commit artifacts!
+            assert pub.outcome is not None
+            self._finish(pub.outcome)
             return False
 
         if self.next_step_name == "stage_blob":
@@ -3301,55 +3949,81 @@ class CasBlobWriterSession:
                     return True
                 self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
                 return False
+            except IoError as err:
+                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                return False
             if len(raw) != len(self.blob_bytes) or sha256_hex(raw) != self.digest:
                 self._finish(
                     ErrorOutcome("CORRUPT_STORE", "CorruptStoreError", "Existing CAS blob corrupt")
                 )
                 return False
             if not self.bug_mode.skip_eexist_sync_file:
-                self.fs.sync_file(self.blob_path, actor=self.writer_id)
+                try:
+                    self.fs.sync_file(self.blob_path, actor=self.writer_id)
+                except IoError as err:
+                    self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                    return False
             self.next_step_name = "sync_shard_dir"
             return True
 
         if self.next_step_name == "sync_shard_dir":
             if not (self._dedup_hit and self.bug_mode.skip_eexist_sync_shard_dir):
-                self.fs.sync_dir(self.shard_dir, actor=self.writer_id)
+                try:
+                    self.fs.sync_dir(self.shard_dir, actor=self.writer_id)
+                except IoError as err:
+                    self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                    return False
             self.next_step_name = "sync_cas_dir"
             return True
 
         if self.next_step_name == "sync_cas_dir":
             if not (self._dedup_hit and self.bug_mode.skip_eexist_sync_cas_dir):
-                self.fs.sync_dir(self.cas_dir, actor=self.writer_id)
-            self.next_step_name = "commit_pointer"
+                try:
+                    self.fs.sync_dir(self.cas_dir, actor=self.writer_id)
+                except IoError as err:
+                    self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                    return False
+            self.next_step_name = "stage_pointer_commit"
             return True
 
-        if self.next_step_name == "commit_pointer":
-            desc = self.fs.read_json(f"{self.store_dir}/fsqlite.json")
-            head, _ = resolve_head(self.fs, self.store_dir)
-            manifest, db = verify_snapshot_entry(
-                self.fs,
-                self.store_dir,
-                head,
-                expected_store_id=desc["store_id"],
-                expected_blobs_mode=desc["blobs_mode"],
-            )
+        if self.next_step_name == "stage_pointer_commit":
+            try:
+                desc = self.fs.read_json(f"{self.store_dir}/fsqlite.json")
+                head, _ = resolve_head(self.fs, self.store_dir)
+                if head < 1:
+                    raise CorruptStoreError("Missing HEAD generation")
+                manifest, db = verify_snapshot_entry(
+                    self.fs,
+                    self.store_dir,
+                    head,
+                    expected_store_id=desc["store_id"],
+                    expected_blobs_mode=desc["blobs_mode"],
+                )
+            except (CorruptStoreError, IoError) as err:
+                self._finish(ErrorOutcome(err.code, type(err).__name__, str(err)))
+                return False
+
             new_db = json.loads(json.dumps(db))
-            new_db["blob_pointers"].append(self.digest)
+            docs_table = new_db.setdefault("tables", {}).setdefault(
+                "docs", {"columns": ["id", "blob_sha256"], "rows": []}
+            )
+            docs_table["rows"].append({"id": len(docs_table["rows"]) + 1, "blob_sha256": self.digest})
             payload = encode_db(new_db)
-            target = head + 1
-            att = f"{self.writer_id}-ptr-{target}"
-            snap_name = f"{gen_str(target)}-{att}.sqlite"
-            tmp_snap = f"{self.store_dir}/snapshots/.tmp-{att}.sqlite"
-            final_snap = f"{self.store_dir}/snapshots/{snap_name}"
+            self._target_version = head + 1
+            self._attempt_seq += 1
+            self._attempt_id = f"{self.writer_id}-ptr-a{self._attempt_seq}"
+            self._snap_name = f"{gen_str(self._target_version)}-{self._attempt_id}.sqlite"
+            tmp_snap = f"{self.store_dir}/snapshots/.tmp-{self._attempt_id}.sqlite"
+            final_snap = f"{self.store_dir}/snapshots/{self._snap_name}"
             self.fs.write_file(tmp_snap, payload, excl=True, actor=self.writer_id)
             self.fs.sync_file(tmp_snap, actor=self.writer_id)
             self.fs.rename(tmp_snap, final_snap, actor=self.writer_id)
             self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.writer_id)
 
             mdoc = {
-                "version": target,
-                "attempt_id": att,
-                "snapshot": snap_name,
+                "version": self._target_version,
+                "attempt_id": self._attempt_id,
+                "snapshot": self._snap_name,
                 "parent_snapshot": manifest["snapshot"],
                 "store_id": desc["store_id"],
                 "schema_version": new_db["user_version"],
@@ -3358,19 +4032,23 @@ class CasBlobWriterSession:
                 "created_at": "2026-12-20T00:00:00.000Z",
                 "writer_id": self.writer_id,
             }
-            tmp_m = f"{self.store_dir}/commits/.tmp-{att}.json"
-            self.fs.write_json(tmp_m, mdoc, excl=True, actor=self.writer_id)
-            self.fs.sync_file(tmp_m, actor=self.writer_id)
-            self.fs.link(tmp_m, f"{self.store_dir}/commits/{gen_str(target)}.json", actor=self.writer_id)
-            self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.writer_id)
-            self.fs.unlink(tmp_m, actor=self.writer_id)
-            # Retain blobs/.tmp until AFTER pointer commit succeeds!
-            try:
-                self.fs.unlink(self.tmp_blob, actor=self.writer_id)
-            except FSError:
-                pass
-            self._finish(Ack(version=target, value=self.digest))
-            return False
+            self._tmp_manifest = f"{self.store_dir}/commits/.tmp-{self._attempt_id}.json"
+            self.fs.write_json(self._tmp_manifest, mdoc, excl=True, actor=self.writer_id)
+            self.fs.sync_file(self._tmp_manifest, actor=self.writer_id)
+            self._publisher = ReceiptPublisher(
+                self.fs,
+                store_dir=self.store_dir,
+                actor=self.writer_id,
+                target_version=self._target_version,
+                attempt_id=self._attempt_id,
+                store_id=desc["store_id"],
+                snap_name=self._snap_name,
+                tmp_manifest_path=self._tmp_manifest,
+                parent_version=manifest["version"],
+                parent_snapshot=manifest["snapshot"],
+            )
+            self.next_step_name = self._publisher.next_step_name
+            return True
 
         raise AssertionError(f"Unknown CasBlobWriter step: {self.next_step_name}")
 
@@ -3410,14 +4088,18 @@ class QuiescentGCSession:
 
     Phases:
     1. ``phase1_preflight``: ``read_latest`` freshness discovery, complete gap-free
-       ``commits/1..H`` verification, ``sync_dir(commits/)`` + ``sync_dir(snapshots/)``,
-       and integrity + ``fsqlite_blob_refs`` validation across ALL retained databases
-       (HEAD ``H`` mandatory + still-present retained historical snapshots; legally
-       reclaimed absent ``< H`` snapshots allowed). ZERO deletions.
-    2. ``phase2_compute_live_blobs``: compute union live CAS blob set from retained DBs
-       and enumerate reclaimable candidates. ZERO deletions.
+       ``commits/1..H`` strict receipt verification, ``sync_dir(commits/)`` +
+       ``sync_dir(snapshots/)``, independent protected-snapshot derivation, and
+       integrity + ``fsqlite_blob_refs`` table/column target validation across ALL
+       retained databases (HEAD ``H`` mandatory + still-present retained historical
+       snapshots; legally reclaimed absent ``< H`` snapshots allowed). ZERO deletions.
+    2. ``phase2_compute_live_blobs``: compute union live CAS blob set directly from
+       validated ``(table, column)`` rows across retained DBs, enumerate reclaimable
+       candidates, and assert deletion candidates are STRICTLY DISJOINT from protected
+       snapshots. ZERO deletions.
     3. ``phase3_retire_snapshots``: durably retire excluded historical snapshots and
-       final-name orphans via ``snapshots/.trash/`` strictly BEFORE Phase 4.
+       final-name orphans via ``snapshots/.trash/`` strictly BEFORE Phase 4 while
+       preserving ALL permanent receipts ``commits/1..H``.
     4. ``phase4_sweep_blobs``: sweep unreferenced ``blobs/cas/`` via ``blobs/.trash/``,
        remove abandoned staging files and ``locks/.tmp-*`` dirs, and release lock.
     """
@@ -3455,10 +4137,12 @@ class QuiescentGCSession:
         self._retained_dbs: list[dict[str, Any]] = []
         self._receipts_by_gen: dict[int, dict[str, Any]] = {}
         self._referenced_snap_files: set[str] = set()
+        self._protected_snap_files: set[str] = set()
         self._min_protected: int = 1
         self._reclaim_snaps: list[str] = []
         self._reclaim_orphans: list[str] = []
         self._reclaim_blobs: list[tuple[str, str]] = []
+        self._abandoned_tmp_files: list[str] = []
         self._abandoned_lock_tmps: list[str] = []
 
     @property
@@ -3477,6 +4161,8 @@ class QuiescentGCSession:
         self.fs.record_ack(self.actor, "GC", outcome)
 
     def _retire_snapshot_file(self, sname: str) -> None:
+        if sname in self._protected_snap_files:
+            raise CorruptStoreError(f"Refusing to delete protected snapshot {sname}")
         src = f"{self.store_dir}/snapshots/{sname}"
         if not self.fs.is_file(src):
             return
@@ -3485,6 +4171,29 @@ class QuiescentGCSession:
         self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor)
         self.fs.unlink(trashed, actor=self.actor)
         self.fs.sync_dir(f"{self.store_dir}/snapshots/.trash", actor=self.actor)
+
+    def _enumerate_abandoned_tmp_files(self) -> list[str]:
+        found: list[str] = []
+        dir_specs: list[tuple[str, str, tuple[str, ...]]] = [
+            (f"{self.store_dir}/commits", "commits/", (".tmp-",)),
+            (f"{self.store_dir}/snapshots", "snapshots/", (".tmp-",)),
+            (f"{self.store_dir}/inbox", "inbox/", (".tmp-",)),
+            (f"{self.store_dir}/blobs", "blobs/", (".tmp-",)),
+            (
+                self.store_dir,
+                "",
+                ("init.intent.json.tmp.", "fsqlite.json.tmp.", "data.sqlite.tmp."),
+            ),
+        ]
+        for sub_dir, rel_prefix, prefixes in dir_specs:
+            if not self.fs.is_dir(sub_dir):
+                continue
+            for fname in self.fs.listdir(sub_dir):
+                if any(fname.startswith(p) for p in prefixes) and self.fs.is_file(
+                    f"{sub_dir}/{fname}"
+                ):
+                    found.append(f"{rel_prefix}{fname}")
+        return sorted(found)
 
     def step(self) -> bool:
         if self.done:
@@ -3551,7 +4260,8 @@ class QuiescentGCSession:
                     raise CorruptStoreError("Missing HEAD generation")
                 self._head = head
 
-                # E6: Verify complete gap-free commits/1..H receipt inventory BEFORE any deletion!
+                # A2 & E6: Strictly validate EVERY receipt 1..H (schema, slot, exact derived
+                # snapshot binding, parent_snapshot chain, store_id, and uniqueness) BEFORE mutation!
                 self._receipts_by_gen = {}
                 self._referenced_snap_files = set()
                 prev_snap: str | None = None
@@ -3561,18 +4271,17 @@ class QuiescentGCSession:
                         raise CorruptStoreError(
                             f"Gap in commits/1..{head} receipt inventory: missing {mpath}"
                         )
-                    m = self.fs.read_json(mpath)
-                    if m.get("version") != g or m.get("store_id") != sid:
-                        raise CorruptStoreError(f"Invalid commit receipt metadata at generation {g}")
-                    sname = m.get("snapshot")
-                    if not isinstance(sname, str) or not SNAP_RE.match(sname):
-                        raise CorruptStoreError(f"Invalid snapshot name in receipt {g}")
-                    if g == 1:
-                        if m.get("parent_snapshot") is not None:
-                            raise CorruptStoreError("Gen-1 receipt parent_snapshot must be null")
-                    elif m.get("parent_snapshot") != prev_snap:
+                    m = validate_commit_receipt(
+                        self.fs.read_json(mpath),
+                        expected_version=g,
+                        expected_store_id=sid,
+                        expected_parent_snapshot=prev_snap,
+                        check_parent_snapshot=True,
+                    )
+                    sname = m["snapshot"]
+                    if sname in self._referenced_snap_files:
                         raise CorruptStoreError(
-                            f"Broken parent_snapshot chain at gen {g}: {m.get('parent_snapshot')} != {prev_snap}"
+                            f"Duplicate/aliased snapshot reference across receipts: {sname}"
                         )
                     self._receipts_by_gen[g] = m
                     self._referenced_snap_files.add(sname)
@@ -3592,10 +4301,13 @@ class QuiescentGCSession:
                     else range(1, head + 1)
                 )
 
-                # E4 & E8: Verify HEAD H (mandatory; missing H is ALWAYS corrupt) plus every
+                # A2: Independently derive protected snapshot set (HEAD mandatory + still-present
+                # historical snapshots in retained window).
+                self._protected_snap_files = {self._receipts_by_gen[head]["snapshot"]}
+                # A6, E4 & E8: Verify HEAD H (mandatory; missing H is ALWAYS corrupt) plus every
                 # still-present historical snapshot in the retained window (treating absent < H
-                # with intact receipt as legally reclaimed) AND validate fsqlite_blob_refs across
-                # ALL retained DBs BEFORE deleting a single file!
+                # with intact receipt as legally reclaimed) AND validate fsqlite_blob_refs AND
+                # every registered (table, column) target across ALL retained DBs BEFORE deleting!
                 self._retained_dbs = []
                 for g in retained_window:
                     snap_name = self._receipts_by_gen[g]["snapshot"]
@@ -3606,12 +4318,19 @@ class QuiescentGCSession:
                         and not self.bug_mode.require_all_window_snapshots_present
                     ):
                         continue
+                    self._protected_snap_files.add(snap_name)
                     if self.bug_mode.skip_protected_checksum_check:
                         raw = self.fs.read_file(snap_path)
                         try:
                             db = json.loads(raw.decode("utf-8"))
                         except Exception:
-                            db = {"blob_pointers": [], "fsqlite_blob_refs": {"registry_version": 1, "columns": [["docs", "blob_sha256"]]}}
+                            db = {
+                                "fsqlite_blob_refs": {
+                                    "registry_version": 1,
+                                    "columns": [["docs", "blob_sha256"]],
+                                },
+                                "tables": {"docs": {"columns": ["id", "blob_sha256"], "rows": []}},
+                            }
                     else:
                         _, db = verify_snapshot_entry(
                             self.fs,
@@ -3621,26 +4340,18 @@ class QuiescentGCSession:
                             expected_blobs_mode=self._blobs_mode,
                         )
                     if self._blobs_mode == "cas":
-                        reg = db.get("fsqlite_blob_refs")
-                        if (
-                            not isinstance(reg, dict)
-                            or reg.get("registry_version") != 1
-                            or not isinstance(reg.get("columns"), list)
-                            or len(reg["columns"]) == 0
-                        ):
-                            raise CorruptStoreError("Missing or invalid fsqlite_blob_refs registry")
+                        validate_blob_refs_registry(db)
                     self._retained_dbs.append(db)
 
                 self.next_step_name = "phase2_compute_live_blobs"
                 return True
 
             if self.next_step_name == "phase2_compute_live_blobs":
+                # A6: Compute live CAS blob mark set directly from validated (table, column) rows!
                 live_hashes: set[str] = set()
                 if self._blobs_mode == "cas":
                     for db in self._retained_dbs:
-                        for h in db.get("blob_pointers", []):
-                            if isinstance(h, str):
-                                live_hashes.add(h)
+                        live_hashes.update(extract_live_blob_refs(db))
 
                 # Excluded historical snapshots < min_protected (only when retiring snapshots).
                 self._reclaim_snaps = []
@@ -3657,6 +4368,14 @@ class QuiescentGCSession:
                         if SNAP_RE.match(fname) and fname not in self._referenced_snap_files:
                             self._reclaim_orphans.append(fname)
 
+                # A2: Assert deletion candidates are STRICTLY DISJOINT from protected snapshots!
+                candidate_deletions = set(self._reclaim_snaps) | set(self._reclaim_orphans)
+                overlap = candidate_deletions & self._protected_snap_files
+                if overlap:
+                    raise CorruptStoreError(
+                        f"GC deletion candidates overlap protected snapshots: {sorted(overlap)}"
+                    )
+
                 # Unreferenced CAS blobs.
                 self._reclaim_blobs = []
                 if self._blobs_mode == "cas" and self.fs.is_dir(f"{self.store_dir}/blobs/cas"):
@@ -3670,6 +4389,7 @@ class QuiescentGCSession:
                             if HEX64_RE.match(bname) and bname not in live_hashes:
                                 self._reclaim_blobs.append((shard, bname))
 
+                self._abandoned_tmp_files = self._enumerate_abandoned_tmp_files()
                 self._abandoned_lock_tmps = [
                     e
                     for e in self.fs.listdir(f"{self.store_dir}/locks")
@@ -3687,6 +4407,7 @@ class QuiescentGCSession:
                                 "reclaim_snaps": list(self._reclaim_snaps),
                                 "reclaim_orphans": list(self._reclaim_orphans),
                                 "reclaim_blobs": [b for _, b in self._reclaim_blobs],
+                                "abandoned_tmp_files": list(self._abandoned_tmp_files),
                                 "abandoned_lock_tmps": list(self._abandoned_lock_tmps),
                             },
                         )
@@ -3721,6 +4442,7 @@ class QuiescentGCSession:
                                 "reclaimed_snaps": list(self._reclaim_snaps),
                                 "reclaimed_orphans": list(self._reclaim_orphans),
                                 "reclaimed_blobs": [b for _, b in self._reclaim_blobs],
+                                "cleaned_tmp_files": list(self._abandoned_tmp_files),
                                 "cleaned_lock_tmps": list(self._abandoned_lock_tmps),
                             },
                         )
@@ -3746,10 +4468,11 @@ class QuiescentGCSession:
                             self.fs.unlink(f"{self.store_dir}/blobs/{e}", actor=self.actor)
                     self.fs.sync_dir(f"{self.store_dir}/blobs", actor=self.actor)
 
-                # Clean abandoned *.tmp-* / *.tmp.* staging files across commits/, snapshots/, and <store_dir>.
+                # Clean abandoned *.tmp-* / *.tmp.* staging files across commits/, snapshots/, inbox/, and <store_dir>.
                 for sub_dir, prefixes in (
                     (f"{self.store_dir}/commits", (".tmp-",)),
                     (f"{self.store_dir}/snapshots", (".tmp-",)),
+                    (f"{self.store_dir}/inbox", (".tmp-",)),
                     (
                         self.store_dir,
                         ("init.intent.json.tmp.", "fsqlite.json.tmp.", "data.sqlite.tmp."),
@@ -3794,6 +4517,7 @@ class QuiescentGCSession:
                             "reclaimed_snaps": list(self._reclaim_snaps),
                             "reclaimed_orphans": list(self._reclaim_orphans),
                             "reclaimed_blobs": [b for _, b in self._reclaim_blobs],
+                            "cleaned_tmp_files": list(self._abandoned_tmp_files),
                             "cleaned_lock_tmps": list(self._abandoned_lock_tmps),
                         },
                     )
@@ -3904,7 +4628,9 @@ def assert_cas_pointers_durable_across_crashes(
             if not variant.is_file(spath):
                 continue
             db = decode_db(variant.read_file(spath))
-            for h in db.get("blob_pointers", []):
+            if desc["blobs_mode"] != "cas":
+                continue
+            for h in extract_live_blob_refs(db):
                 bpath = f"{store_dir}/blobs/cas/{h[:2]}/{h}"
                 if not variant.is_file(bpath):
                     raise AssertionError(

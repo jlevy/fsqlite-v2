@@ -21,12 +21,12 @@
     "strict_json": {
       "path": "fixtures/strict-json/cases.json",
       "kind": "raw-byte-files",
-      "description": "Raw-byte fsqlite.json fixtures testing duplicate keys, exact integer tokens, unknown fields, forbidden durability=cache with blobs_mode=cas, UTF-8 BOM, 64 KiB cap, format dispatch, and malformed JSON."
+      "description": "Raw-byte fsqlite.json fixtures testing duplicate keys, exact integer tokens, non-JSON NaN/Infinity constants, unknown fields, forbidden durability=cache with blobs_mode=cas, UTF-8 BOM, 64 KiB cap, format dispatch, and malformed JSON."
     },
     "recognition": {
       "path": "fixtures/recognition/cases.json",
       "kind": "directory-recipes",
-      "description": "Declarative directory-setup recipes covering all 6 recognition states across structural/deep checks plus non-root EACCES permission probes."
+      "description": "Declarative directory-setup recipes covering all 6 recognition states across structural/deep checks (isolated snapshot checksum, WAL B-tree page corruption, CAS registry/blob negative cases, caller FK violations) plus non-root EACCES permission probes."
     },
     "mountinfo": {
       "path": "fixtures/mountinfo/cases.json",
@@ -36,12 +36,12 @@
     "dirlock": {
       "path": "fixtures/dirlock/cases.json",
       "kind": "wire-vectors-and-decisions",
-      "description": "Cross-language DirLock owner-<token>.json wire vectors, Darwin nonzero-subsecond microseconds, Linux /proc/<pid>/stat parsing, B3 boot_id local_locks gating, EPERM alive, null/incomparable fallback, and fs_now_ms TTL expiry."
+      "description": "Cross-language DirLock owner-<token>.json wire vectors, Darwin nonzero-subsecond microseconds, Linux /proc/<pid>/stat parsing, explicit Linux vs. Darwin platform namespace rules, B3 boot_id local_locks gating, EPERM alive, null/incomparable fallback, and fs_now_ms TTL expiry."
     },
     "schedules": {
       "path": "fixtures/schedules/schedules.json",
       "kind": "conformance-schedules",
-      "description": "Structured catalog of all normative conformance categories and schedules covering A1-A18, A20-A23, A26-A27, B1-B8, C1-C17, D1-D8, and E1-E14."
+      "description": "Structured catalog of all normative conformance categories and schedules covering A1-A18, A20-A23, A26-A27, B1-B8, C1-C17, D1-D8, E1-E14, and F1-F10."
     }
   },
   "cli_adapter_contract": {

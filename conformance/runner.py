@@ -5,8 +5,9 @@ Pure Python standard library (>= 3.11), zero third-party dependencies.
 
 CLI usage:
     python3 conformance/runner.py --self-check [--json]
-    python3 conformance/runner.py --cli <cmd...> [--suite strict-json|recognition|fsinspect|cli|all]
-                                  [--skip-permission-bits] [--json]
+    python3 conformance/runner.py --cli uv run --directory packages/python --frozen fsqlite
+    python3 conformance/runner.py --cli node packages/typescript/dist/cli.js
+    python3 conformance/runner.py --suite cli --cli target/debug/fsqlite [--skip-permission-bits] [--json]
 
 Importable API:
     load_manifest(conformance_dir=None)
@@ -20,10 +21,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -47,6 +50,30 @@ INBOX_MAX_BYTES = 1048576  # 1 MiB
 SAFE_INT_MIN = -9007199254740991  # -(2^53 - 1) (E10)
 SAFE_INT_MAX = 9007199254740991  # +(2^53 - 1) (E10)
 REQUIRED_REVIEW_E_REFS: frozenset[str] = frozenset(f"E{i}" for i in range(1, 15))
+REQUIRED_REVIEW_F_REFS: frozenset[str] = frozenset(f"F{i}" for i in range(1, 11))
+PUBLISHED_CLI_SUBCOMMANDS: tuple[str, ...] = (
+    "info",
+    "validate",
+    "stats",
+    "doctor",
+    "fsinspect",
+    "compact",
+    "gc",
+    "seal",
+)
+VALID_DIRLOCK_PLATFORMS: frozenset[str] = frozenset({"linux", "darwin"})
+VALID_ENVELOPE_STATES: frozenset[str] = frozenset(
+    {
+        "healthy",
+        "error",
+        "in-flight",
+        "corrupt",
+        "not-a-store",
+        "invalid",
+        "unsupported",
+    }
+)
+_UNSPECIFIED: Any = object()
 
 REQUIRED_EXIT_CODES: frozenset[int] = frozenset({0, 1, 2, 3, 4})
 
@@ -394,6 +421,21 @@ class CaseResult:
 
 
 @dataclass(frozen=True)
+class ManifestLayout:
+    """Manifest-resolved schema, fixture, and CLI contract paths."""
+
+    error_taxonomy: Path
+    cli_envelopes: Path
+    normalization: Path
+    strict_json: Path
+    recognition: Path
+    mountinfo: Path
+    dirlock: Path
+    schedules: Path
+    subcommands: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ConformanceRunResult:
     """Aggregate result of running black-box CLI conformance suites."""
 
@@ -404,6 +446,8 @@ class ConformanceRunResult:
     failed: int
     skipped: int
     results: list[CaseResult] = field(default_factory=list)
+    covered_commands: list[str] = field(default_factory=list)
+    uncovered_commands: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -413,6 +457,8 @@ class ConformanceRunResult:
             "passed": self.passed,
             "failed": self.failed,
             "skipped": self.skipped,
+            "covered_commands": list(self.covered_commands),
+            "uncovered_commands": list(self.uncovered_commands),
             "results": [r.to_dict() for r in self.results],
         }
 
@@ -431,12 +477,20 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise StrictJsonError(f"non-standard JSON numeric constant: {token!r}")
+
+
 def parse_json_strict_text(text: str, *, source: str = "<input>") -> Any:
-    """Parse JSON text strictly (no BOM, no duplicate object keys)."""
+    """Parse JSON text strictly (no BOM, no duplicate object keys, no NaN/Infinity)."""
     if text.startswith("\ufeff"):
         raise StrictJsonError(f"{source}: unexpected UTF-8 BOM")
     try:
-        return json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+        return json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
     except StrictJsonError as exc:
         raise StrictJsonError(f"{source}: {exc}") from exc
     except json.JSONDecodeError as exc:
@@ -444,7 +498,7 @@ def parse_json_strict_text(text: str, *, source: str = "<input>") -> Any:
 
 
 def load_json_strict(path: Path) -> Any:
-    """Load a UTF-8 JSON file strictly (no BOM, valid UTF-8, no duplicate keys)."""
+    """Load a UTF-8 JSON file strictly (no BOM, valid UTF-8, no duplicate keys, no NaN/Infinity)."""
     raw = path.read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
         raise StrictJsonError(f"{path}: unexpected UTF-8 BOM")
@@ -463,6 +517,85 @@ def _resolve_conformance_dir(conformance_dir: Path | str | None) -> Path:
 
 def _is_exact_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
+
+
+def _strict_json_equal(actual: Any, expected: Any) -> bool:
+    """Compare two JSON values strictly without Python bool/int coercion (0 != False, 1 != True)."""
+    if expected is None or actual is None:
+        return actual is None and expected is None
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return isinstance(actual, bool) and isinstance(expected, bool) and actual is expected
+    if _is_exact_int(expected) or _is_exact_int(actual):
+        return _is_exact_int(actual) and _is_exact_int(expected) and actual == expected
+    if isinstance(expected, float) or isinstance(actual, float):
+        return (
+            isinstance(actual, float)
+            and isinstance(expected, float)
+            and math.isfinite(actual)
+            and math.isfinite(expected)
+            and actual == expected
+        )
+    if isinstance(expected, str) or isinstance(actual, str):
+        return isinstance(actual, str) and isinstance(expected, str) and actual == expected
+    if isinstance(expected, list) or isinstance(actual, list):
+        return (
+            isinstance(actual, list)
+            and isinstance(expected, list)
+            and len(actual) == len(expected)
+            and all(_strict_json_equal(a, b) for a, b in zip(actual, expected))
+        )
+    if isinstance(expected, Mapping) or isinstance(actual, Mapping):
+        if not (isinstance(actual, Mapping) and isinstance(expected, Mapping)):
+            return False
+        if set(actual.keys()) != set(expected.keys()):
+            return False
+        return all(_strict_json_equal(actual[k], expected[k]) for k in expected)
+    return type(actual) is type(expected) and actual == expected
+
+
+def _canonicalize_path_for_compare(path_str: str) -> str:
+    """Canonicalize a path string, resolving nearest existing ancestor for symlinks."""
+    normalized = path_str.replace("\\", "/")
+    if normalized == ":memory:":
+        return normalized
+    p = Path(normalized)
+    if p.exists():
+        return os.path.realpath(str(p)).replace("\\", "/").rstrip("/") or "/"
+    # Resolve nearest existing ancestor + trailing non-existent components.
+    missing_parts: list[str] = []
+    cur = p
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            break
+        missing_parts.append(cur.name)
+        cur = parent
+    base = os.path.realpath(str(cur)).replace("\\", "/").rstrip("/")
+    if not missing_parts:
+        return base or "/"
+    tail = "/".join(reversed(missing_parts))
+    return f"{base}/{tail}" if base else f"/{tail}"
+
+
+def _paths_match(actual: str, expected: Path | str) -> bool:
+    """Return True if actual path refers to the same path as expected (allowing realpath alias)."""
+    if not isinstance(actual, str) or not actual:
+        return False
+    raw_a = actual.replace("\\", "/").rstrip("/") or "/"
+    raw_e = str(expected).replace("\\", "/").rstrip("/") or "/"
+    if raw_a == raw_e:
+        return True
+    return _canonicalize_path_for_compare(raw_a) == _canonicalize_path_for_compare(raw_e)
 
 
 def _is_within_dir(path: Path, root: Path) -> bool:
@@ -494,8 +627,8 @@ def _has_duplicate_key_in_raw_json(raw: bytes, target_key: str) -> bool:
         return out
 
     try:
-        json.loads(text, object_pairs_hook=_hook)
-    except json.JSONDecodeError:
+        json.loads(text, object_pairs_hook=_hook, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, StrictJsonError):
         return False
     return found
 
@@ -696,6 +829,156 @@ def classify_linux_fstype(fstype: str) -> tuple[bool, bool]:
     if fs in NON_LOCAL_MOUNT_FSTYPES:
         return (False, False)
     return (False, False)
+
+
+def classify_mount_category(local_locks: bool, persistent: bool) -> str:
+    """Map (local_locks, persistent) onto canonical mount classification."""
+    if local_locks and persistent:
+        return "local-disk"
+    if local_locks and not persistent:
+        return "volatile-local"
+    if (not local_locks) and persistent:
+        return "persistent-shared"
+    return "unknown"
+
+
+def evaluate_mount_admission(
+    local_locks: bool, persistent: bool
+) -> dict[str, dict[str, Any]]:
+    """Reference f2.0 admission matrix across all 4 (engine, durability) modes."""
+    refuse: dict[str, Any] = {
+        "action": "refuse",
+        "error_code": "NON_LOCAL_MOUNT",
+        "library_error": "NonLocalMountError",
+        "exit_code": 1,
+    }
+    if local_locks and persistent:
+        return {
+            "wal+authoritative": {"action": "allow"},
+            "wal+cache": {"action": "allow"},
+            "snapshot+authoritative": {"action": "allow"},
+            "snapshot+cache": {"action": "allow"},
+        }
+    if local_locks and not persistent:
+        return {
+            "wal+authoritative": dict(refuse),
+            "wal+cache": {"action": "allow"},
+            "snapshot+authoritative": dict(refuse),
+            "snapshot+cache": {"action": "allow"},
+        }
+    if (not local_locks) and persistent:
+        return {
+            "wal+authoritative": dict(refuse),
+            "wal+cache": {"action": "relocate", "would_relocate_wal_cache": True},
+            "snapshot+authoritative": {"action": "allow_qualified"},
+            "snapshot+cache": {"action": "allow_qualified"},
+        }
+    # Unknown / unverified (local_locks=False, persistent=False): fail closed.
+    return {
+        "wal+authoritative": dict(refuse),
+        "wal+cache": {"action": "relocate", "would_relocate_wal_cache": True},
+        "snapshot+authoritative": dict(refuse),
+        "snapshot+cache": {
+            "action": "refuse_unless_explicit",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1,
+        },
+    }
+
+
+def evaluate_dirlock_decision(case: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Reference f2.0 DirLock stale-owner decision logic (A9, A18, B3, B8).
+
+    Returns ``(stale, allow_instant_reclaim)``:
+    - Platform is explicit (``"linux"`` or ``"darwin"``).
+    - Linux requires two equal non-null ``pid_namespace`` values for local PID proof;
+      Darwin allows ``null`` namespaces (no Linux PID namespaces).
+    - ``EPERM`` on ``kill(pid, 0)`` is treated as alive (never instant proof of death).
+    - Missing or incomparable ``pid_start`` / ``pid_start_unit`` is inconclusive and
+      routes to ``(fs_now_ms - owner_mtime_ms) > ttl_ms`` expiry.
+    - Reboot proof (``owner.boot_id != local.boot_id`` on same host) applies ONLY when
+      ``local_locks is True``.
+    """
+    platform = case.get("platform")
+    if platform not in VALID_DIRLOCK_PLATFORMS:
+        raise ValueError(
+            f"dirlock decision case must specify platform in {sorted(VALID_DIRLOCK_PLATFORMS)}, got {platform!r}"
+        )
+    local_locks = case.get("local_locks")
+    if not isinstance(local_locks, bool):
+        raise ValueError(f"dirlock decision local_locks must be bool, got {local_locks!r}")
+    local_id = case.get("local_identity")
+    owner = case.get("owner")
+    os_probe = case.get("os_probe")
+    clock = case.get("clock")
+    if not (
+        isinstance(local_id, Mapping)
+        and isinstance(owner, Mapping)
+        and isinstance(os_probe, Mapping)
+        and isinstance(clock, Mapping)
+    ):
+        raise ValueError("dirlock decision case missing local_identity/owner/os_probe/clock objects")
+
+    ttl_ms = owner.get("ttl_ms")
+    fs_now_ms = clock.get("fs_now_ms")
+    owner_mtime_ms = clock.get("owner_mtime_ms")
+    if not (_is_exact_int(ttl_ms) and _is_exact_int(fs_now_ms) and _is_exact_int(owner_mtime_ms)):
+        raise ValueError("dirlock decision ttl_ms, fs_now_ms, owner_mtime_ms must be exact integers")
+
+    ttl_expired = (fs_now_ms - owner_mtime_ms) > ttl_ms
+
+    o_host = owner.get("host")
+    l_host = local_id.get("host")
+    if isinstance(o_host, str) and isinstance(l_host, str) and o_host == l_host:
+        o_boot = owner.get("boot_id")
+        l_boot = local_id.get("boot_id")
+        if isinstance(o_boot, str) and isinstance(l_boot, str):
+            if o_boot != l_boot:
+                if local_locks:
+                    return (True, True)
+                # Shared mount (local_locks == False): different boot_id on same hostname
+                # is inconclusive -> fall through to fs_now_ms TTL expiry.
+                return (ttl_expired, False)
+
+            # Same host and same non-null boot_id: check platform namespace rule.
+            o_ns = owner.get("pid_namespace")
+            l_ns = local_id.get("pid_namespace")
+            if platform == "linux":
+                ns_ok = (
+                    isinstance(o_ns, str)
+                    and isinstance(l_ns, str)
+                    and o_ns == l_ns
+                )
+            else:
+                # Darwin has no Linux PID namespaces; null is valid.
+                ns_ok = o_ns is None and l_ns is None
+
+            if ns_ok and _is_exact_int(owner.get("pid")):
+                kill_res = os_probe.get("kill_0_result")
+                if kill_res == "ESRCH":
+                    return (True, True)
+                if kill_res in ("0", "EPERM"):
+                    o_start = owner.get("pid_start")
+                    o_unit = owner.get("pid_start_unit")
+                    obs_start = os_probe.get("observed_pid_start")
+                    obs_unit = os_probe.get(
+                        "observed_pid_start_unit", local_id.get("pid_start_unit")
+                    )
+                    if (
+                        _is_exact_int(o_start)
+                        and _is_exact_int(obs_start)
+                        and isinstance(o_unit, str)
+                        and isinstance(obs_unit, str)
+                        and o_unit == obs_unit
+                    ):
+                        if o_start != obs_start:
+                            return (True, True)
+                        return (False, False)
+                    # Missing or incomparable pid_start / pid_start_unit -> TTL expiry.
+                    return (ttl_expired, False)
+
+    return (ttl_expired, False)
 
 
 # ---------------------------------------------------------------------------
@@ -968,8 +1251,7 @@ def normalize_value(
                 ok_type = True
             elif (
                 t == "number"
-                and isinstance(val, (int, float))
-                and not isinstance(val, bool)
+                and _is_finite_number(val)
             ):
                 ok_type = True
             elif t == "boolean" and isinstance(val, bool):
@@ -989,7 +1271,7 @@ def normalize_value(
                 raise NormalizationError(
                     f"{field_path}: value {val!r} does not match {regex.pattern!r}"
                 )
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if _is_finite_number(val):
             minimum = fspec.get("minimum")
             if isinstance(minimum, (int, float)) and val < minimum:
                 raise NormalizationError(
@@ -997,6 +1279,10 @@ def normalize_value(
                 )
 
     def _walk(node: Any, dotted_path: str, key: str) -> Any:
+        if isinstance(node, float) and not math.isfinite(node):
+            raise NormalizationError(
+                f"{dotted_path or '<root>'}: non-finite float value {node!r} is forbidden in JSON"
+            )
         if isinstance(node, Mapping):
             # Canonical sorted key order ensures deterministic positional UUID numbering.
             out: dict[str, Any] = {}
@@ -1121,6 +1407,105 @@ def normalize_value(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_manifest_layout(
+    conformance_dir: Path,
+    manifest: Mapping[str, Any],
+    errors: list[str],
+) -> ManifestLayout | None:
+    """Resolve ALL required schema and fixture paths ONCE from manifest.json (A15)."""
+    schemas_sec = manifest.get("schemas")
+    fixtures_sec = manifest.get("fixtures")
+    if not isinstance(schemas_sec, Mapping):
+        errors.append("manifest.json: missing 'schemas' mapping")
+        return None
+    if not isinstance(fixtures_sec, Mapping):
+        errors.append("manifest.json: missing 'fixtures' mapping")
+        return None
+
+    def _resolve_entry(section: Mapping[str, Any], section_name: str, key: str) -> Path | None:
+        entry = section.get(key)
+        rel: str | None = None
+        if isinstance(entry, str):
+            rel = entry
+        elif isinstance(entry, Mapping) and isinstance(entry.get("path"), str):
+            rel = entry["path"]
+        if not rel:
+            errors.append(f"manifest.json: missing required entry {section_name}.{key}")
+            return None
+        full_path = (conformance_dir / rel).resolve()
+        if not _is_within_dir(full_path, conformance_dir):
+            errors.append(
+                f"manifest.json: {section_name}.{key} escapes conformance directory: {rel}"
+            )
+            return None
+        if not full_path.exists():
+            errors.append(f"manifest.json: {section_name}.{key} does not exist: {rel}")
+            return None
+        return full_path
+
+    error_taxonomy = _resolve_entry(schemas_sec, "schemas", "error_taxonomy")
+    cli_envelopes = _resolve_entry(schemas_sec, "schemas", "cli_envelopes")
+    normalization = _resolve_entry(schemas_sec, "schemas", "normalization")
+    strict_json = _resolve_entry(fixtures_sec, "fixtures", "strict_json")
+    recognition = _resolve_entry(fixtures_sec, "fixtures", "recognition")
+    mountinfo = _resolve_entry(fixtures_sec, "fixtures", "mountinfo")
+    dirlock = _resolve_entry(fixtures_sec, "fixtures", "dirlock")
+    schedules = _resolve_entry(fixtures_sec, "fixtures", "schedules")
+
+    cli_contract = manifest.get("cli_adapter_contract")
+    subcommands_raw = (
+        cli_contract.get("subcommands") if isinstance(cli_contract, Mapping) else None
+    )
+    subcommands: tuple[str, ...] = ()
+    if not isinstance(subcommands_raw, list) or not all(
+        isinstance(s, str) and s for s in subcommands_raw
+    ):
+        errors.append(
+            "manifest.json: cli_adapter_contract.subcommands must be a non-empty list of strings"
+        )
+    else:
+        subcommands = tuple(subcommands_raw)
+        missing_cmds = [c for c in PUBLISHED_CLI_SUBCOMMANDS if c not in subcommands]
+        if missing_cmds:
+            errors.append(
+                f"manifest.json: cli_adapter_contract.subcommands missing published commands {missing_cmds}"
+            )
+
+    if any(
+        p is None
+        for p in (
+            error_taxonomy,
+            cli_envelopes,
+            normalization,
+            strict_json,
+            recognition,
+            mountinfo,
+            dirlock,
+            schedules,
+        )
+    ):
+        return None
+    assert error_taxonomy is not None
+    assert cli_envelopes is not None
+    assert normalization is not None
+    assert strict_json is not None
+    assert recognition is not None
+    assert mountinfo is not None
+    assert dirlock is not None
+    assert schedules is not None
+    return ManifestLayout(
+        error_taxonomy=error_taxonomy,
+        cli_envelopes=cli_envelopes,
+        normalization=normalization,
+        strict_json=strict_json,
+        recognition=recognition,
+        mountinfo=mountinfo,
+        dirlock=dirlock,
+        schedules=schedules,
+        subcommands=subcommands or PUBLISHED_CLI_SUBCOMMANDS,
+    )
+
+
 def _extract_error_taxonomy_codes(
     taxonomy: Mapping[str, Any],
 ) -> dict[str, tuple[str | None, int | None]]:
@@ -1156,6 +1541,113 @@ def _extract_error_taxonomy_codes(
                 _ingest_entry(item)
 
     return found
+
+
+def _extract_state_taxonomy(
+    taxonomy: Mapping[str, Any],
+) -> dict[str, tuple[int, str | None, str | None]]:
+    """Extract envelope_state -> (exit_code, expected_error_code_or_none, expected_error_name_or_none)."""
+    states: dict[str, tuple[int, str | None, str | None]] = {
+        "error": (1, None, None),
+    }
+    rec_states = taxonomy.get("recognition_states")
+    if isinstance(rec_states, list):
+        for item in rec_states:
+            if not isinstance(item, Mapping):
+                continue
+            st = item.get("state")
+            ec = item.get("exit_code")
+            err_code = item.get("error_code")
+            lib_err = item.get("library_error")
+            if isinstance(st, str) and _is_exact_int(ec):
+                states[st] = (
+                    ec,
+                    str(err_code) if isinstance(err_code, str) else None,
+                    str(lib_err) if isinstance(lib_err, str) else None,
+                )
+    return states
+
+
+def _validate_state_code_exit_consistency(
+    *,
+    context: str,
+    state: Any,
+    exit_code: Any,
+    error_code: Any,
+    error_name: Any,
+    taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    state_taxonomy: Mapping[str, tuple[int, str | None, str | None]],
+    errors: list[str],
+) -> None:
+    """Assert state, exit_code, error_code, and error_name agree strictly with error-taxonomy.json."""
+    if not isinstance(state, str) or state not in VALID_ENVELOPE_STATES:
+        errors.append(f"{context}: invalid or missing expected_state {state!r}")
+        return
+    if not _is_exact_int(exit_code) or exit_code not in REQUIRED_EXIT_CODES:
+        errors.append(f"{context}: invalid or missing expected_exit_code {exit_code!r}")
+        return
+
+    if state in state_taxonomy:
+        exp_ec, exp_code, exp_name = state_taxonomy[state]
+        if exit_code != exp_ec:
+            errors.append(
+                f"{context}: state {state!r} has expected_exit_code={exit_code}, "
+                f"but error-taxonomy.json requires exit_code={exp_ec}"
+            )
+        if state == "healthy":
+            if error_code is not None:
+                errors.append(
+                    f"{context}: state 'healthy' must have expected_error_code=null, got {error_code!r}"
+                )
+            if error_name is not None:
+                errors.append(
+                    f"{context}: state 'healthy' must have expected_error_name=null, got {error_name!r}"
+                )
+        elif state == "error":
+            if not isinstance(error_code, str) or error_code not in taxonomy_codes:
+                errors.append(
+                    f"{context}: state 'error' requires an operational error_code from taxonomy, got {error_code!r}"
+                )
+            else:
+                tax_name, tax_ec = taxonomy_codes[error_code]
+                if tax_ec is not None and tax_ec != 1:
+                    errors.append(
+                        f"{context}: state 'error' references error_code {error_code!r} "
+                        f"with taxonomy exit_code={tax_ec} (expected 1)"
+                    )
+                if error_name is not None and tax_name is not None and error_name != tax_name:
+                    errors.append(
+                        f"{context}: error_name {error_name!r} disagrees with taxonomy name {tax_name!r} for {error_code!r}"
+                    )
+        else:
+            if exp_code is not None and error_code != exp_code:
+                errors.append(
+                    f"{context}: state {state!r} has expected_error_code={error_code!r}, "
+                    f"expected {exp_code!r}"
+                )
+            if error_name is not None and exp_name is not None and error_name != exp_name:
+                errors.append(
+                    f"{context}: state {state!r} has expected_error_name={error_name!r}, "
+                    f"expected {exp_name!r}"
+                )
+
+    if error_code is not None:
+        if not isinstance(error_code, str) or error_code not in taxonomy_codes:
+            errors.append(
+                f"{context}: expected_error_code {error_code!r} not found in error-taxonomy.json"
+            )
+        else:
+            tax_name, tax_ec = taxonomy_codes[error_code]
+            if tax_ec is not None and exit_code != tax_ec:
+                errors.append(
+                    f"{context}: expected_exit_code={exit_code} disagrees with taxonomy "
+                    f"exit_code={tax_ec} for error_code {error_code!r}"
+                )
+            if error_name is not None and tax_name is not None and error_name != tax_name:
+                errors.append(
+                    f"{context}: expected_error_name={error_name!r} disagrees with taxonomy "
+                    f"name={tax_name!r} for error_code {error_code!r}"
+                )
 
 
 def _collect_regex_strings(
@@ -1417,12 +1909,12 @@ def _validate_cli_envelopes(
             f"must equal {sorted(VALID_RESOLUTION_METHODS)}, got {res_enum!r}"
         )
 
-    # Validate commands section (info, validate, fsinspect, gc, etc.).
+    # Validate commands section (all 8 published CLI subcommands).
     commands = envelopes.get("commands")
     if not isinstance(commands, Mapping):
         errors.append("cli-envelopes.json: missing commands section")
     else:
-        for req_cmd in ("info", "validate", "fsinspect", "gc"):
+        for req_cmd in PUBLISHED_CLI_SUBCOMMANDS:
             if req_cmd not in commands:
                 errors.append(f"cli-envelopes.json: missing command schema {req_cmd!r}")
         fsinspect_spec = commands.get("fsinspect")
@@ -1519,6 +2011,15 @@ def _validate_cli_envelopes(
                     errors.append(
                         "cli-envelopes.json: gc --dry-run --apply must fail with InvalidArgumentError (E7)"
                     )
+            sig_contract = gc_spec.get("library_signature_contract")
+            if not (
+                isinstance(sig_contract, Mapping)
+                and sig_contract.get("spec_ref") == "F2"
+                and "(*, dry_run" in str(sig_contract.get("python", ""))
+            ):
+                errors.append(
+                    "cli-envelopes.json: gc.library_signature_contract must document keyword-only Python gc (F2)"
+                )
 
     # Validate every embedded regex in cli-envelopes.json compiles cleanly.
     for rpath, pattern in _collect_regex_strings(envelopes, "cli-envelopes"):
@@ -1563,7 +2064,8 @@ def _validate_normalization_schema(
 def _validate_strict_json_fixtures(
     conformance_dir: Path,
     cases_path: Path,
-    taxonomy_codes: Mapping[str, Any],
+    taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    state_taxonomy: Mapping[str, tuple[int, str | None, str | None]],
     errors: list[str],
 ) -> int:
     """Validate conformance/fixtures/strict-json/cases.json and forensic raw-byte properties."""
@@ -1613,27 +2115,31 @@ def _validate_strict_json_fixtures(
             else:
                 files_by_basename[fpath.name] = fpath
 
+        expected_state = case.get("expected_state") or case.get("state")
         expected_error_code = case.get("expected_error_code")
         if expected_error_code is None and "error_code" in case:
             expected_error_code = case.get("error_code")
-        if expected_error_code is not None:
-            if not isinstance(expected_error_code, str):
-                errors.append(
-                    f"strict-json case {cid!r}: expected_error_code must be string or null"
-                )
-            elif expected_error_code not in taxonomy_codes:
-                errors.append(
-                    f"strict-json case {cid!r}: expected_error_code "
-                    f"{expected_error_code!r} not found in error-taxonomy.json"
-                )
-
+        expected_error_name = case.get("expected_error_name")
         ec = case.get("expected_exit_code")
         if ec is None and "exit_code" in case:
             ec = case.get("exit_code")
-        if ec is not None and (not _is_exact_int(ec) or ec not in REQUIRED_EXIT_CODES):
-            errors.append(
-                f"strict-json case {cid!r}: invalid expected_exit_code {ec!r}"
-            )
+
+        _validate_state_code_exit_consistency(
+            context=f"strict-json case {cid!r}",
+            state=expected_state,
+            exit_code=ec,
+            error_code=expected_error_code,
+            error_name=expected_error_name,
+            taxonomy_codes=taxonomy_codes,
+            state_taxonomy=state_taxonomy,
+            errors=errors,
+        )
+        if expected_error_code == "UNSUPPORTED_FORMAT":
+            details = case.get("expected_error_details")
+            if not isinstance(details, Mapping) or not isinstance(details.get("format"), str):
+                errors.append(
+                    f"strict-json case {cid!r}: UNSUPPORTED_FORMAT must specify string expected_error_details.format"
+                )
 
     def _find_named_fixture(basename: str) -> Path | None:
         if basename in files_by_basename:
@@ -1738,6 +2244,44 @@ def _validate_strict_json_fixtures(
                     "strict-json/cases.json: cache-with-cas.json must expect invalid / exit 4 / INVALID_DESCRIPTOR (E12)"
                 )
 
+    # Forensic Check 7 (A16): nan-constant.json & unknown-format-malformed-json.json
+    # MUST fail strict JSON parsing before format dispatch and expect invalid (exit 4).
+    for special_name, expected_substr in (
+        ("nan-constant.json", "NaN"),
+        ("unknown-format-malformed-json.json", "f3.0"),
+    ):
+        sp_path = _find_named_fixture(special_name)
+        if sp_path is None:
+            errors.append(f"strict-json: required fixture {special_name!r} not found (A16)")
+            continue
+        raw_txt = sp_path.read_bytes().decode("utf-8", errors="replace")
+        if expected_substr not in raw_txt:
+            errors.append(
+                f"strict-json: {special_name} must contain {expected_substr!r} (A16)"
+            )
+        try:
+            load_json_strict(sp_path)
+            errors.append(
+                f"strict-json: {special_name} unexpectedly parsed cleanly under load_json_strict (A16)"
+            )
+        except StrictJsonError:
+            pass
+        sp_cases = [c for c in cases if str(c.get("file") or "") == special_name]
+        if not sp_cases:
+            errors.append(
+                f"strict-json/cases.json: missing case referencing {special_name!r} (A16)"
+            )
+        else:
+            sc = sp_cases[0]
+            if (
+                sc.get("expected_state") != "invalid"
+                or sc.get("expected_exit_code") != 4
+                or sc.get("expected_error_code") != "INVALID_DESCRIPTOR"
+            ):
+                errors.append(
+                    f"strict-json/cases.json: {special_name} must expect invalid / exit 4 / INVALID_DESCRIPTOR (A16)"
+                )
+
     return len(cases)
 
 
@@ -1771,7 +2315,9 @@ def _extract_recognition_expectations(
 def _validate_recognition_fixtures(
     conformance_dir: Path,
     cases_path: Path,
-    taxonomy_codes: Mapping[str, Any],
+    strict_json_dir: Path,
+    taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    state_taxonomy: Mapping[str, tuple[int, str | None, str | None]],
     errors: list[str],
 ) -> int:
     """Validate conformance/fixtures/recognition/cases.json."""
@@ -1793,7 +2339,6 @@ def _validate_recognition_fixtures(
     covered_states: set[str] = set()
     covered_error_codes: set[str] = set()
     base_dir = cases_path.parent
-    strict_json_dir = conformance_dir / "fixtures" / "strict-json"
 
     for idx, case in enumerate(cases):
         cid = str(case.get("id") or case.get("name") or f"case[{idx}]")
@@ -1801,31 +2346,33 @@ def _validate_recognition_fixtures(
             errors.append(f"recognition/cases.json: duplicate case id {cid!r}")
         seen_ids.add(cid)
 
-        for mode_label, exp in _extract_recognition_expectations(case):
+        exps = _extract_recognition_expectations(case)
+        if not exps:
+            errors.append(f"recognition case {cid!r}: contains no invocations/expectations")
+        for mode_label, exp in exps:
             st = exp.get("expected_state") or exp.get("state")
             if isinstance(st, str):
                 covered_states.add(st)
-                if st not in RECOGNITION_STATE_EXIT_CODES and st != "error":
-                    errors.append(
-                        f"recognition case {cid!r} ({mode_label}): unknown expected state {st!r}"
-                    )
             ec = exp.get("expected_exit_code")
             if ec is None and "exit_code" in exp:
                 ec = exp.get("exit_code")
-            if ec is not None and (not _is_exact_int(ec) or ec not in REQUIRED_EXIT_CODES):
-                errors.append(
-                    f"recognition case {cid!r} ({mode_label}): invalid exit_code {ec!r}"
-                )
             err_code = exp.get("expected_error_code")
             if err_code is None and "error_code" in exp:
                 err_code = exp.get("error_code")
-            if err_code is not None:
-                if not isinstance(err_code, str) or err_code not in taxonomy_codes:
-                    errors.append(
-                        f"recognition case {cid!r} ({mode_label}): unknown error_code {err_code!r}"
-                    )
-                else:
-                    covered_error_codes.add(err_code)
+            err_name = exp.get("expected_error_name")
+            if isinstance(err_code, str) and err_code in taxonomy_codes:
+                covered_error_codes.add(err_code)
+
+            _validate_state_code_exit_consistency(
+                context=f"recognition case {cid!r} ({mode_label})",
+                state=st,
+                exit_code=ec,
+                error_code=err_code,
+                error_name=err_name,
+                taxonomy_codes=taxonomy_codes,
+                state_taxonomy=state_taxonomy,
+                errors=errors,
+            )
 
         # Verify any referenced raw_fixture_copies, copy_fixtures, or fixture files exist.
         setup = case.get("setup")
@@ -1885,7 +2432,7 @@ def _validate_mountinfo_fixtures(
     taxonomy_codes: Mapping[str, Any],
     errors: list[str],
 ) -> int:
-    """Validate conformance/fixtures/mountinfo/ cases and every .mountinfo file."""
+    """Validate conformance/fixtures/mountinfo/ cases, topology, and reference admission matrix."""
     mountinfo_dir = (
         mountinfo_ref_path.parent if mountinfo_ref_path.is_file() else mountinfo_ref_path
     )
@@ -1912,114 +2459,196 @@ def _validate_mountinfo_fixtures(
         if mountinfo_ref_path.is_file() and mountinfo_ref_path.suffix == ".json"
         else mountinfo_dir / "cases.json"
     )
-    if cases_path.is_file():
-        try:
-            data = load_json_strict(cases_path)
-        except ConformanceError as exc:
-            errors.append(f"mountinfo/cases.json: {exc}")
-            return len(disk_files)
+    if not cases_path.is_file():
+        errors.append(f"missing mountinfo cases file: {cases_path}")
+        return len(parsed_files)
 
-        cases = _extract_case_list(data, "cases", "fixtures", "vectors")
-        if not cases:
-            errors.append("mountinfo/cases.json: contains no cases")
-        for idx, case in enumerate(cases):
-            cid = str(case.get("id") or case.get("name") or f"case[{idx}]")
-            ref = (
-                case.get("mountinfo_file")
-                or case.get("file")
-                or case.get("fixture")
-                or case.get("path")
+    try:
+        data = load_json_strict(cases_path)
+    except ConformanceError as exc:
+        errors.append(f"mountinfo/cases.json: {exc}")
+        return len(disk_files)
+
+    cases = _extract_case_list(data, "cases", "fixtures", "vectors")
+    if not cases:
+        errors.append("mountinfo/cases.json: contains no cases")
+    for idx, case in enumerate(cases):
+        cid = str(case.get("id") or case.get("name") or f"case[{idx}]")
+        ref = (
+            case.get("mountinfo_file")
+            or case.get("file")
+            or case.get("fixture")
+            or case.get("path")
+        )
+        if not isinstance(ref, str) or not ref:
+            errors.append(f"mountinfo case {cid!r}: missing .mountinfo file reference")
+            continue
+        fpath = _resolve_fixture_file(ref, mountinfo_dir, conformance_dir)
+        if not fpath.is_file():
+            errors.append(
+                f"mountinfo case {cid!r}: referenced .mountinfo file missing: {fpath}"
             )
-            if isinstance(ref, str) and ref:
-                fpath = _resolve_fixture_file(ref, mountinfo_dir, conformance_dir)
-                if not fpath.is_file():
-                    errors.append(
-                        f"mountinfo case {cid!r}: referenced .mountinfo file missing: {fpath}"
-                    )
-                    continue
-                if fpath.resolve() not in parsed_files:
-                    try:
-                        parsed_files[fpath.resolve()] = parse_mountinfo(
-                            fpath.read_text(encoding="utf-8"), source=str(fpath)
-                        )
-                    except (OSError, UnicodeDecodeError, ValueError) as exc:
+            continue
+        if fpath.resolve() not in parsed_files:
+            try:
+                parsed_files[fpath.resolve()] = parse_mountinfo(
+                    fpath.read_text(encoding="utf-8"), source=str(fpath)
+                )
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                errors.append(
+                    f"mountinfo case {cid!r}: failed to parse {fpath.name}: {exc}"
+                )
+                continue
+        entries = parsed_files[fpath.resolve()]
+        by_id = {e.mount_id: e for e in entries}
+        exp_obj = (
+            case.get("expected")
+            if isinstance(case.get("expected"), Mapping)
+            else case
+        )
+
+        # Verify statx_mnt_id exists in field 1 when provided.
+        statx_id = case.get("statx_mnt_id")
+        if _is_exact_int(statx_id) and statx_id not in by_id:
+            errors.append(
+                f"mountinfo case {cid!r}: statx_mnt_id={statx_id} absent from {fpath.name}"
+            )
+        # Verify STATX_MNT_ID_UNIQUE negative sample does NOT collide with field 1.
+        statx_unique_neg = case.get("statx_mnt_id_unique_negative")
+        if _is_exact_int(statx_unique_neg) and statx_unique_neg in by_id:
+            errors.append(
+                f"mountinfo case {cid!r}: statx_mnt_id_unique_negative unexpectedly matched field 1"
+            )
+
+        # Cross-verify visible mount-tree topology resolution & reference admission matrix (A15).
+        target_path = case.get("target_path") or case.get("query_path")
+        if not isinstance(target_path, str):
+            errors.append(f"mountinfo case {cid!r}: missing target_path")
+            continue
+
+        resolved = resolve_mount_topology(entries, target_path)
+        exp_mnt_id = exp_obj.get("mount_id")
+        if exp_mnt_id is None:
+            exp_mnt_id = exp_obj.get("expected_mount_id")
+        if _is_exact_int(exp_mnt_id):
+            if resolved is None or resolved.mount_id != exp_mnt_id:
+                got = None if resolved is None else resolved.mount_id
+                errors.append(
+                    f"mountinfo case {cid!r}: topology resolver got mount_id={got}, "
+                    f"expected {exp_mnt_id} for {target_path!r}"
+                )
+        exp_mp = exp_obj.get("mount_point")
+        if isinstance(exp_mp, str) and resolved is not None:
+            if resolved.mount_point != exp_mp:
+                errors.append(
+                    f"mountinfo case {cid!r}: topology resolver got mount_point={resolved.mount_point!r}, "
+                    f"expected {exp_mp!r}"
+                )
+        if resolved is None:
+            errors.append(f"mountinfo case {cid!r}: failed to resolve {target_path!r}")
+            continue
+
+        local_locks, persistent = classify_linux_fstype(resolved.fstype)
+        if not isinstance(exp_obj.get("local_locks"), bool) or (
+            local_locks != exp_obj["local_locks"]
+        ):
+            errors.append(
+                f"mountinfo case {cid!r}: fstype {resolved.fstype!r} classified "
+                f"local_locks={local_locks}, expected {exp_obj.get('local_locks')!r}"
+            )
+        if not isinstance(exp_obj.get("persistent"), bool) or (
+            persistent != exp_obj["persistent"]
+        ):
+            errors.append(
+                f"mountinfo case {cid!r}: fstype {resolved.fstype!r} classified "
+                f"persistent={persistent}, expected {exp_obj.get('persistent')!r}"
+            )
+        expected_class = classify_mount_category(local_locks, persistent)
+        if exp_obj.get("classification") != expected_class:
+            errors.append(
+                f"mountinfo case {cid!r}: classification={exp_obj.get('classification')!r}, "
+                f"reference expects {expected_class!r}"
+            )
+
+        # Verify ALL 4 admission modes against reference admission matrix (A15).
+        ref_admission = evaluate_mount_admission(local_locks, persistent)
+        admission = exp_obj.get("admission")
+        if not isinstance(admission, Mapping):
+            errors.append(f"mountinfo case {cid!r}: missing expected.admission matrix")
+            continue
+        for mode_key, ref_adm in ref_admission.items():
+            adm = admission.get(mode_key)
+            if not isinstance(adm, Mapping):
+                errors.append(
+                    f"mountinfo case {cid!r}: missing admission.{mode_key}"
+                )
+                continue
+            if adm.get("action") != ref_adm["action"]:
+                errors.append(
+                    f"mountinfo case {cid!r} admission.{mode_key}: action={adm.get('action')!r}, "
+                    f"reference expects {ref_adm['action']!r}"
+                )
+            for req_field in ("error_code", "library_error", "exit_code", "would_relocate_wal_cache"):
+                if req_field in ref_adm:
+                    if not _strict_json_equal(adm.get(req_field), ref_adm[req_field]):
                         errors.append(
-                            f"mountinfo case {cid!r}: failed to parse {fpath.name}: {exc}"
+                            f"mountinfo case {cid!r} admission.{mode_key}.{req_field}="
+                            f"{adm.get(req_field)!r}, reference expects {ref_adm[req_field]!r}"
                         )
-                        continue
-                entries = parsed_files[fpath.resolve()]
-                by_id = {e.mount_id: e for e in entries}
-                exp_obj = (
-                    case.get("expected")
-                    if isinstance(case.get("expected"), Mapping)
-                    else case
+            if isinstance(adm.get("error_code"), str) and adm["error_code"] not in taxonomy_codes:
+                errors.append(
+                    f"mountinfo case {cid!r} admission.{mode_key}: "
+                    f"unknown error_code {adm['error_code']!r}"
                 )
 
-                # Verify statx_mnt_id exists in field 1 when provided.
-                statx_id = case.get("statx_mnt_id")
-                if _is_exact_int(statx_id) and statx_id not in by_id:
-                    errors.append(
-                        f"mountinfo case {cid!r}: statx_mnt_id={statx_id} absent from {fpath.name}"
-                    )
-                # Verify STATX_MNT_ID_UNIQUE negative sample does NOT collide with field 1.
-                statx_unique_neg = case.get("statx_mnt_id_unique_negative")
-                if _is_exact_int(statx_unique_neg) and statx_unique_neg in by_id:
-                    errors.append(
-                        f"mountinfo case {cid!r}: statx_mnt_id_unique_negative unexpectedly matched field 1"
-                    )
-
-                # Cross-verify visible mount-tree topology resolution.
-                target_path = case.get("target_path") or case.get("query_path")
-                if isinstance(target_path, str):
-                    resolved = resolve_mount_topology(entries, target_path)
-                    exp_mnt_id = exp_obj.get("mount_id")
-                    if exp_mnt_id is None:
-                        exp_mnt_id = exp_obj.get("expected_mount_id")
-                    if _is_exact_int(exp_mnt_id):
-                        if resolved is None or resolved.mount_id != exp_mnt_id:
-                            got = None if resolved is None else resolved.mount_id
-                            errors.append(
-                                f"mountinfo case {cid!r}: topology resolver got mount_id={got}, "
-                                f"expected {exp_mnt_id} for {target_path!r}"
-                            )
-                    exp_mp = exp_obj.get("mount_point")
-                    if isinstance(exp_mp, str) and resolved is not None:
-                        if resolved.mount_point != exp_mp:
-                            errors.append(
-                                f"mountinfo case {cid!r}: topology resolver got mount_point={resolved.mount_point!r}, "
-                                f"expected {exp_mp!r}"
-                            )
-                    if resolved is not None:
-                        local_locks, persistent = classify_linux_fstype(resolved.fstype)
-                        if isinstance(exp_obj.get("local_locks"), bool) and (
-                            local_locks != exp_obj["local_locks"]
-                        ):
-                            errors.append(
-                                f"mountinfo case {cid!r}: fstype {resolved.fstype!r} classified "
-                                f"local_locks={local_locks}, expected {exp_obj['local_locks']}"
-                            )
-                        if isinstance(exp_obj.get("persistent"), bool) and (
-                            persistent != exp_obj["persistent"]
-                        ):
-                            errors.append(
-                                f"mountinfo case {cid!r}: fstype {resolved.fstype!r} classified "
-                                f"persistent={persistent}, expected {exp_obj['persistent']}"
-                            )
-
-                # Verify admission error codes exist in error-taxonomy.json.
-                admission = exp_obj.get("admission")
-                if isinstance(admission, Mapping):
-                    for mode_key, adm in admission.items():
-                        if isinstance(adm, Mapping) and isinstance(
-                            adm.get("error_code"), str
-                        ):
-                            if adm["error_code"] not in taxonomy_codes:
-                                errors.append(
-                                    f"mountinfo case {cid!r} admission.{mode_key}: "
-                                    f"unknown error_code {adm['error_code']!r}"
-                                )
-
     return len(parsed_files)
+
+
+def _check_dirlock_wire_vector(
+    item: Mapping[str, Any],
+    owner_filename_re: re.Pattern[str],
+    required_keys: set[str],
+    ttl_min: int,
+) -> list[str]:
+    """Return list of wire-schema violations for one DirLock wire_vectors item."""
+    violations: list[str] = []
+    owner = item.get("owner") or item.get("owner_metadata")
+    if not isinstance(owner, Mapping):
+        return ["missing owner object"]
+    missing = sorted(required_keys - set(owner.keys()))
+    if missing:
+        violations.append(f"missing required keys {missing}")
+    extra = sorted(set(owner.keys()) - required_keys)
+    if extra:
+        violations.append(f"unexpected keys {extra}")
+    filename = item.get("filename")
+    if not isinstance(filename, str) or not owner_filename_re.match(filename):
+        violations.append(f"invalid owner filename {filename!r}")
+    token = owner.get("token")
+    if not isinstance(token, str) or not UUID4_RE.match(token):
+        violations.append(f"invalid owner.token {token!r}")
+    elif isinstance(filename, str) and filename != f"owner-{token}.json":
+        violations.append(f"owner.token {token!r} disagrees with filename {filename!r}")
+    pid_start = owner.get("pid_start")
+    pid_start_unit = owner.get("pid_start_unit")
+    if (pid_start is None) != (pid_start_unit is None):
+        violations.append("pid_start and pid_start_unit must be null/non-null together")
+    if pid_start is not None and not _is_exact_int(pid_start):
+        violations.append(f"pid_start must be exact int or null, got {pid_start!r}")
+    if pid_start_unit is not None and pid_start_unit not in VALID_PID_START_UNITS:
+        violations.append(f"invalid pid_start_unit {pid_start_unit!r}")
+    ttl_ms = owner.get("ttl_ms")
+    if not _is_exact_int(ttl_ms) or ttl_ms < ttl_min:
+        violations.append(f"ttl_ms must be exact integer >= {ttl_min}, got {ttl_ms!r}")
+    if not isinstance(owner.get("host"), str) or not owner["host"]:
+        violations.append("host must be non-empty string")
+    if not _is_exact_int(owner.get("pid")) or owner["pid"] < 1:
+        violations.append(f"pid must be exact integer >= 1, got {owner.get('pid')!r}")
+    for ts_key in ("created_at", "heartbeat_at"):
+        ts = owner.get(ts_key)
+        if not isinstance(ts, str) or not TIMESTAMP_UTC_RE.match(ts):
+            violations.append(f"{ts_key} invalid UTC timestamp {ts!r}")
+    return violations
 
 
 def _validate_dirlock_fixtures(
@@ -2027,7 +2656,7 @@ def _validate_dirlock_fixtures(
     taxonomy_codes: Mapping[str, Any],
     errors: list[str],
 ) -> int:
-    """Validate conformance/fixtures/dirlock/cases.json."""
+    """Validate conformance/fixtures/dirlock/cases.json wire vectors, proc/stat, and decisions (A9, A15)."""
     if not cases_path.is_file():
         errors.append(f"missing dirlock cases file: {cases_path}")
         return 0
@@ -2036,6 +2665,9 @@ def _validate_dirlock_fixtures(
     except ConformanceError as exc:
         errors.append(f"dirlock/cases.json: {exc}")
         return 0
+    if not isinstance(data, Mapping):
+        errors.append("dirlock/cases.json: root must be a JSON object")
+        return 0
 
     for rpath, pattern in _collect_regex_strings(data, "dirlock"):
         try:
@@ -2043,81 +2675,101 @@ def _validate_dirlock_fixtures(
         except re.error as exc:
             errors.append(f"dirlock/cases.json: invalid regex at {rpath}: {exc}")
 
-    # Collect cases across all top-level arrays.
-    all_items: list[dict[str, Any]] = []
-    if isinstance(data, list):
-        all_items.extend(x for x in data if isinstance(x, dict))
-    elif isinstance(data, Mapping):
-        for key in (
-            "cases",
-            "vectors",
-            "wire_vectors",
-            "owner_vectors",
-            "owner_wire_vectors",
-            "decision_cases",
-            "reclaim_decision_cases",
-            "stale_decisions",
-            "proc_stat_cases",
-            "linux_proc_stat_vectors",
-        ):
-            val = data.get(key)
-            if isinstance(val, list):
-                all_items.extend(x for x in val if isinstance(x, dict))
+    constraints = data.get("schema_constraints")
+    req_keys = set(
+        constraints.get("required_keys")
+        if isinstance(constraints, Mapping) and isinstance(constraints.get("required_keys"), list)
+        else (
+            "host",
+            "boot_id",
+            "pid_namespace",
+            "pid",
+            "pid_start",
+            "pid_start_unit",
+            "token",
+            "created_at",
+            "heartbeat_at",
+            "ttl_ms",
+        )
+    )
+    owner_fn_re = re.compile(
+        str(constraints.get("owner_filename_regex"))
+        if isinstance(constraints, Mapping) and isinstance(constraints.get("owner_filename_regex"), str)
+        else r"^owner-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$"
+    )
+    ttl_min = (
+        int(constraints["ttl_ms_minimum"])
+        if isinstance(constraints, Mapping) and _is_exact_int(constraints.get("ttl_ms_minimum"))
+        else 1000
+    )
 
-    if not all_items:
-        errors.append("dirlock/cases.json: contains no test cases or wire vectors")
-        return 0
+    wire_vectors = data.get("wire_vectors")
+    proc_vectors = data.get("linux_proc_stat_vectors")
+    decision_cases = data.get("decision_cases")
+    if not isinstance(wire_vectors, list) or not wire_vectors:
+        errors.append("dirlock/cases.json: wire_vectors must be a non-empty list")
+        wire_vectors = []
+    if not isinstance(proc_vectors, list) or not proc_vectors:
+        errors.append("dirlock/cases.json: linux_proc_stat_vectors must be a non-empty list")
+        proc_vectors = []
+    if not isinstance(decision_cases, list) or not decision_cases:
+        errors.append("dirlock/cases.json: decision_cases must be a non-empty list")
+        decision_cases = []
 
     seen_ids: set[str] = set()
-    for idx, item in enumerate(all_items):
-        cid = str(item.get("id") or item.get("name") or f"dirlock[{idx}]")
+    total_count = 0
+
+    for idx, item in enumerate(wire_vectors):
+        if not isinstance(item, Mapping):
+            errors.append(f"dirlock wire_vectors[{idx}]: expected object")
+            continue
+        total_count += 1
+        cid = str(item.get("id") or f"wire[{idx}]")
         if cid in seen_ids:
             errors.append(f"dirlock/cases.json: duplicate case id {cid!r}")
         seen_ids.add(cid)
 
-        # Validate valid owner wire objects (skip cases intentionally marked valid=false).
         is_invalid_case = bool(item.get("expect_invalid") or item.get("valid") is False)
-        owner = item.get("owner") or item.get("owner_metadata")
-        if isinstance(owner, Mapping) and not is_invalid_case:
-            pid_start = owner.get("pid_start")
-            pid_start_unit = owner.get("pid_start_unit")
-            if (pid_start is None) != (pid_start_unit is None):
+        violations = _check_dirlock_wire_vector(item, owner_fn_re, req_keys, ttl_min)
+        if not is_invalid_case and violations:
+            errors.append(f"dirlock wire vector {cid!r}: unexpected violations {violations}")
+        elif is_invalid_case and not violations:
+            errors.append(
+                f"dirlock wire vector {cid!r}: marked valid=false but passed all wire constraints"
+            )
+        owner = item.get("owner")
+        src = item.get("source_inputs")
+        if (
+            not is_invalid_case
+            and isinstance(owner, Mapping)
+            and isinstance(src, Mapping)
+            and _is_exact_int(src.get("kp_proc_p_starttime_tv_sec"))
+            and _is_exact_int(src.get("kp_proc_p_starttime_tv_usec"))
+            and _is_exact_int(owner.get("pid_start"))
+        ):
+            expected_us = (
+                src["kp_proc_p_starttime_tv_sec"] * 1_000_000
+                + src["kp_proc_p_starttime_tv_usec"]
+            )
+            if owner["pid_start"] != expected_us:
                 errors.append(
-                    f"dirlock case {cid!r}: pid_start and pid_start_unit must be null/non-null together"
+                    f"dirlock case {cid!r}: darwin_epoch_us {owner['pid_start']} != {expected_us}"
                 )
-            if pid_start_unit is not None and pid_start_unit not in VALID_PID_START_UNITS:
-                errors.append(
-                    f"dirlock case {cid!r}: invalid pid_start_unit {pid_start_unit!r}"
-                )
-            token = owner.get("token")
-            if isinstance(token, str) and not UUID4_RE.match(token):
-                errors.append(
-                    f"dirlock case {cid!r}: owner.token is not a valid UUIDv4: {token!r}"
-                )
-            # Cross-verify Darwin microsecond arithmetic if source_inputs provided.
-            src = item.get("source_inputs")
-            if (
-                isinstance(src, Mapping)
-                and _is_exact_int(src.get("kp_proc_p_starttime_tv_sec"))
-                and _is_exact_int(src.get("kp_proc_p_starttime_tv_usec"))
-                and _is_exact_int(pid_start)
-            ):
-                expected_us = (
-                    src["kp_proc_p_starttime_tv_sec"] * 1_000_000
-                    + src["kp_proc_p_starttime_tv_usec"]
-                )
-                if pid_start != expected_us:
-                    errors.append(
-                        f"dirlock case {cid!r}: darwin_epoch_us {pid_start} != {expected_us}"
-                    )
 
-        # Cross-verify Linux /proc/<pid>/stat parsing strictly after last ')'.
+    for idx, item in enumerate(proc_vectors):
+        if not isinstance(item, Mapping):
+            errors.append(f"dirlock linux_proc_stat_vectors[{idx}]: expected object")
+            continue
+        total_count += 1
+        cid = str(item.get("id") or f"proc_stat[{idx}]")
+        if cid in seen_ids:
+            errors.append(f"dirlock/cases.json: duplicate case id {cid!r}")
+        seen_ids.add(cid)
         raw_stat = item.get("raw_stat")
         if isinstance(raw_stat, str) and _is_exact_int(item.get("expected_pid_start")):
             try:
                 last_rparen = raw_stat.rindex(")")
                 fields_after = raw_stat[last_rparen + 1 :].strip().split()
-                # Field 3 (state) is index 0; field 22 (starttime) is index 19.
                 parsed_start = int(fields_after[19])
                 if parsed_start != item["expected_pid_start"]:
                     errors.append(
@@ -2129,13 +2781,64 @@ def _validate_dirlock_fixtures(
                     f"dirlock case {cid!r}: failed to parse raw_stat: {exc}"
                 )
 
+    observed_platforms: set[str] = set()
+    for idx, item in enumerate(decision_cases):
+        if not isinstance(item, Mapping):
+            errors.append(f"dirlock decision_cases[{idx}]: expected object")
+            continue
+        total_count += 1
+        cid = str(item.get("id") or f"decision[{idx}]")
+        if cid in seen_ids:
+            errors.append(f"dirlock/cases.json: duplicate case id {cid!r}")
+        seen_ids.add(cid)
+
+        plat = item.get("platform")
+        if plat not in VALID_DIRLOCK_PLATFORMS:
+            errors.append(
+                f"dirlock decision {cid!r}: missing or invalid platform {plat!r}; "
+                f"expected one of {sorted(VALID_DIRLOCK_PLATFORMS)} (A9)"
+            )
+            continue
+        observed_platforms.add(str(plat))
+
+        exp = item.get("expected")
+        if not isinstance(exp, Mapping) or not isinstance(exp.get("stale"), bool) or not isinstance(
+            exp.get("allow_instant_reclaim"), bool
+        ):
+            errors.append(
+                f"dirlock decision {cid!r}: expected must include boolean stale and allow_instant_reclaim"
+            )
+            continue
+
+        try:
+            actual_stale, actual_instant = evaluate_dirlock_decision(item)
+        except ValueError as exc:
+            errors.append(f"dirlock decision {cid!r}: {exc}")
+            continue
+        if actual_stale is not exp["stale"]:
+            errors.append(
+                f"dirlock decision {cid!r}: reference evaluator got stale={actual_stale}, "
+                f"fixture expects stale={exp['stale']} (A9, A15)"
+            )
+        if actual_instant is not exp["allow_instant_reclaim"]:
+            errors.append(
+                f"dirlock decision {cid!r}: reference evaluator got "
+                f"allow_instant_reclaim={actual_instant}, fixture expects {exp['allow_instant_reclaim']} (A9, A15)"
+            )
+
         err_code = item.get("expected_error_code") or item.get("error_code")
         if isinstance(err_code, str) and err_code not in taxonomy_codes:
             errors.append(
                 f"dirlock case {cid!r}: unknown error code {err_code!r}"
             )
 
-    return len(all_items)
+    missing_plats = sorted(VALID_DIRLOCK_PLATFORMS - observed_platforms)
+    if missing_plats:
+        errors.append(
+            f"dirlock/cases.json: decision_cases must cover both linux and darwin, missing {missing_plats} (A9)"
+        )
+
+    return total_count
 
 
 def _validate_schedules_fixtures(
@@ -2143,7 +2846,7 @@ def _validate_schedules_fixtures(
     taxonomy_codes: Mapping[str, Any],
     errors: list[str],
 ) -> int:
-    """Validate conformance/fixtures/schedules/schedules.json."""
+    """Validate conformance/fixtures/schedules/schedules.json (A15, E1-E14, F1-F10)."""
     if not schedules_path.is_file():
         errors.append(f"missing schedules file: {schedules_path}")
         return 0
@@ -2152,68 +2855,93 @@ def _validate_schedules_fixtures(
     except ConformanceError as exc:
         errors.append(f"schedules/schedules.json: {exc}")
         return 0
-
-    schedules: list[dict[str, Any]] = []
-    if isinstance(data, list):
-        schedules.extend(x for x in data if isinstance(x, dict))
-    elif isinstance(data, Mapping):
-        if isinstance(data.get("schedules"), list):
-            schedules.extend(x for x in data["schedules"] if isinstance(x, dict))
-        if isinstance(data.get("categories"), list):
-            for cat in data["categories"]:
-                if isinstance(cat, Mapping) and isinstance(cat.get("schedules"), list):
-                    schedules.extend(
-                        x for x in cat["schedules"] if isinstance(x, dict)
-                    )
-            if not schedules:
-                schedules.extend(x for x in data["categories"] if isinstance(x, dict))
-
-    if not schedules:
-        errors.append("schedules/schedules.json: contains no schedules")
+    if not isinstance(data, Mapping):
+        errors.append("schedules/schedules.json: root must be a JSON object")
         return 0
 
+    raw_schedules = data.get("schedules")
+    if not isinstance(raw_schedules, list) or not raw_schedules:
+        errors.append("schedules/schedules.json: schedules must be a non-empty list")
+        return 0
+    schedules = [x for x in raw_schedules if isinstance(x, dict)]
+    if len(schedules) != len(raw_schedules):
+        errors.append("schedules/schedules.json: all entries in schedules must be JSON objects")
+
     categories_by_num: dict[int, str] = {}
-    if isinstance(data, Mapping) and isinstance(data.get("categories"), list):
-        for cat in data["categories"]:
-            if isinstance(cat, Mapping) and _is_exact_int(cat.get("number")):
-                categories_by_num[cat["number"]] = str(cat.get("name", ""))
+    raw_categories = data.get("categories")
+    if not isinstance(raw_categories, list) or not raw_categories:
+        errors.append("schedules/schedules.json: categories must be a non-empty list")
+    else:
+        for cat in raw_categories:
+            if (
+                isinstance(cat, Mapping)
+                and _is_exact_int(cat.get("number"))
+                and isinstance(cat.get("name"), str)
+                and cat["name"].strip()
+            ):
+                categories_by_num[cat["number"]] = cat["name"]
+            else:
+                errors.append(
+                    f"schedules/schedules.json: invalid category entry {cat!r}"
+                )
+    expected_cat_nums = set(range(1, 14))
+    missing_cats = sorted(expected_cat_nums - set(categories_by_num.keys()))
+    if missing_cats:
+        errors.append(
+            f"schedules/schedules.json: categories missing numbers {missing_cats}"
+        )
 
     seen_ids: set[str] = set()
     observed_spec_refs: set[str] = set()
+    covered_cat_nums: set[int] = set()
     for idx, sched in enumerate(schedules):
         sid = str(sched.get("id") or sched.get("schedule_id") or f"schedule[{idx}]")
         if sid in seen_ids:
             errors.append(f"schedules/schedules.json: duplicate schedule id {sid!r}")
         seen_ids.add(sid)
 
-        spec_refs = sched.get("spec_refs")
-        if isinstance(spec_refs, list):
-            for ref in spec_refs:
-                if isinstance(ref, str):
-                    observed_spec_refs.add(ref)
-
-        desc = (
-            sched.get("scenario")
-            or sched.get("description")
-            or sched.get("summary")
-            or sched.get("title")
-        )
-        if not isinstance(desc, str) or not desc.strip():
+        cat_name = sched.get("category")
+        if not isinstance(cat_name, str) or not cat_name.strip():
             errors.append(
-                f"schedules/schedules.json: schedule {sid!r} missing scenario/description/title"
+                f"schedules/schedules.json: schedule {sid!r} missing non-empty category"
             )
-        if "assertions" in sched:
-            assertions = sched["assertions"]
-            if not isinstance(assertions, list) or not assertions or not all(
-                isinstance(a, str) and a.strip() for a in assertions
-            ):
-                errors.append(
-                    f"schedules/schedules.json: schedule {sid!r} assertions must be a non-empty list of strings"
-                )
         cat_num = sched.get("category_number")
-        if categories_by_num and _is_exact_int(cat_num) and cat_num not in categories_by_num:
+        if not _is_exact_int(cat_num) or cat_num not in categories_by_num:
             errors.append(
-                f"schedules/schedules.json: schedule {sid!r} references unknown category_number {cat_num}"
+                f"schedules/schedules.json: schedule {sid!r} has missing/unknown category_number {cat_num!r}"
+            )
+        else:
+            covered_cat_nums.add(cat_num)
+            if isinstance(cat_name, str) and cat_name != categories_by_num[cat_num]:
+                errors.append(
+                    f"schedules/schedules.json: schedule {sid!r} category {cat_name!r} "
+                    f"disagrees with category {cat_num} name {categories_by_num[cat_num]!r}"
+                )
+
+        spec_refs = sched.get("spec_refs")
+        if not isinstance(spec_refs, list) or not spec_refs or not all(
+            isinstance(ref, str) and ref.strip() for ref in spec_refs
+        ):
+            errors.append(
+                f"schedules/schedules.json: schedule {sid!r} spec_refs must be a non-empty list of strings"
+            )
+        else:
+            for ref in spec_refs:
+                observed_spec_refs.add(ref)
+
+        scenario = sched.get("scenario")
+        if not isinstance(scenario, str) or not scenario.strip():
+            errors.append(
+                f"schedules/schedules.json: schedule {sid!r} missing non-empty scenario"
+            )
+
+        # Unconditionally require non-empty assertions on EVERY schedule (A15).
+        assertions = sched.get("assertions")
+        if not isinstance(assertions, list) or not assertions or not all(
+            isinstance(a, str) and a.strip() for a in assertions
+        ):
+            errors.append(
+                f"schedules/schedules.json: schedule {sid!r} assertions must be a non-empty list of strings"
             )
 
         # Validate any referenced error codes exist in error-taxonomy.json.
@@ -2232,21 +2960,33 @@ def _validate_schedules_fixtures(
                             f"schedules/schedules.json: schedule {sid!r} references unknown error {ec!r}"
                         )
 
-    # Validate Cross-Language JSON Numeric Profile metadata (E10) and Review E coverage (E1-E14).
-    if isinstance(data, Mapping):
-        num_prof = data.get("cross_language_numeric_profile")
-        if not isinstance(num_prof, Mapping):
+    uncovered_cats = sorted(set(categories_by_num.keys()) - covered_cat_nums)
+    if uncovered_cats:
+        errors.append(
+            f"schedules/schedules.json: categories without any schedule {uncovered_cats}"
+        )
+
+    # Validate Cross-Language JSON Numeric Profile metadata (E10 + binary64 rounding)
+    # and Review E (E1-E14) + Review F (F1-F10) coverage.
+    num_prof = data.get("cross_language_numeric_profile")
+    if not isinstance(num_prof, Mapping):
+        errors.append(
+            "schedules/schedules.json: missing cross_language_numeric_profile block (E10)"
+        )
+    else:
+        if num_prof.get("min_safe_integer") != SAFE_INT_MIN or num_prof.get(
+            "max_safe_integer"
+        ) != SAFE_INT_MAX:
             errors.append(
-                "schedules/schedules.json: missing cross_language_numeric_profile block (E10)"
+                "schedules/schedules.json: cross_language_numeric_profile safe integer bounds "
+                f"must be [{SAFE_INT_MIN}, {SAFE_INT_MAX}] (E10)"
             )
-        else:
-            if num_prof.get("min_safe_integer") != SAFE_INT_MIN or num_prof.get(
-                "max_safe_integer"
-            ) != SAFE_INT_MAX:
-                errors.append(
-                    "schedules/schedules.json: cross_language_numeric_profile safe integer bounds "
-                    f"must be [{SAFE_INT_MIN}, {SAFE_INT_MAX}] (E10)"
-                )
+        rejected = num_prof.get("rejected_tokens")
+        if not isinstance(rejected, list) or "9007199254740991.5" not in rejected:
+            errors.append(
+                "schedules/schedules.json: cross_language_numeric_profile.rejected_tokens "
+                "must include '9007199254740991.5' (binary64 rounding)"
+            )
     missing_review_e = sorted(
         REQUIRED_REVIEW_E_REFS - observed_spec_refs, key=lambda r: int(r[1:])
     )
@@ -2254,18 +2994,25 @@ def _validate_schedules_fixtures(
         errors.append(
             f"schedules/schedules.json: missing Review E spec_refs {missing_review_e}"
         )
+    missing_review_f = sorted(
+        REQUIRED_REVIEW_F_REFS - observed_spec_refs, key=lambda r: int(r[1:])
+    )
+    if missing_review_f:
+        errors.append(
+            f"schedules/schedules.json: missing Review F spec_refs {missing_review_f}"
+        )
 
     return len(schedules)
 
 
 def self_check(conformance_dir: Path | str | None = None) -> SelfCheckResult:
-    """Validate the entire conformance/ corpus on disk."""
+    """Validate the entire conformance/ corpus on disk via manifest-driven discovery (A15)."""
     root = _resolve_conformance_dir(conformance_dir)
     errors: list[str] = []
     warnings: list[str] = []
     counts: dict[str, int] = {}
 
-    # 1. Load manifest.json and verify every referenced schema and fixture file exists.
+    # 1. Load manifest.json and resolve ALL schema & fixture paths ONCE from manifest.
     try:
         manifest = load_manifest(root)
     except (FileNotFoundError, ConformanceError, OSError) as exc:
@@ -2288,7 +3035,6 @@ def self_check(conformance_dir: Path | str | None = None) -> SelfCheckResult:
     if not manifest_refs:
         errors.append("manifest.json: contains no schema or fixture path references")
 
-    resolved_ref_map: dict[str, Path] = {}
     for label, rel_path in manifest_refs:
         full_path = (root / rel_path).resolve()
         if not _is_within_dir(full_path, root):
@@ -2298,18 +3044,29 @@ def self_check(conformance_dir: Path | str | None = None) -> SelfCheckResult:
             continue
         if not full_path.exists():
             errors.append(f"manifest.json: {label} does not exist: {rel_path}")
-        else:
-            resolved_ref_map[label] = full_path
 
-    # 2. Validate schemas.
-    taxonomy_path = root / "schemas" / "error-taxonomy.json"
-    envelopes_path = root / "schemas" / "cli-envelopes.json"
-    norm_path = root / "schemas" / "normalization.json"
+    layout = _resolve_manifest_layout(root, manifest, errors)
+    if layout is None:
+        return SelfCheckResult(
+            ok=False,
+            conformance_dir=root,
+            errors=errors,
+            warnings=warnings,
+            counts=counts,
+        )
 
-    taxonomy_codes = _validate_error_taxonomy(taxonomy_path, errors)
+    # 2. Validate schemas strictly from manifest-resolved paths.
+    taxonomy_codes = _validate_error_taxonomy(layout.error_taxonomy, errors)
+    state_taxonomy: dict[str, tuple[int, str | None, str | None]] = {}
+    try:
+        tax_raw = load_json_strict(layout.error_taxonomy)
+        if isinstance(tax_raw, Mapping):
+            state_taxonomy = _extract_state_taxonomy(tax_raw)
+    except ConformanceError:
+        pass
     counts["taxonomy_error_codes"] = len(taxonomy_codes)
-    _validate_cli_envelopes(envelopes_path, taxonomy_codes, errors)
-    norm_spec = _validate_normalization_schema(norm_path, errors)
+    _validate_cli_envelopes(layout.cli_envelopes, taxonomy_codes, errors)
+    norm_spec = _validate_normalization_schema(layout.normalization, errors)
     counts["schemas_validated"] = 3
 
     # Verify normalize_value itself executes cleanly with loaded normalization.json.
@@ -2354,35 +3111,40 @@ def self_check(conformance_dir: Path | str | None = None) -> SelfCheckResult:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"normalization self-test failed: {exc}")
 
-    # 3. Validate fixtures.
+    # 3. Validate fixtures strictly from manifest-resolved paths (never hardcoded duplicates).
     counts["strict_json_cases"] = _validate_strict_json_fixtures(
         root,
-        root / "fixtures" / "strict-json" / "cases.json",
+        layout.strict_json,
         taxonomy_codes,
+        state_taxonomy,
         errors,
     )
     counts["recognition_cases"] = _validate_recognition_fixtures(
         root,
-        root / "fixtures" / "recognition" / "cases.json",
+        layout.recognition,
+        layout.strict_json.parent,
         taxonomy_codes,
+        state_taxonomy,
         errors,
     )
     counts["mountinfo_files"] = _validate_mountinfo_fixtures(
         root,
-        root / "fixtures" / "mountinfo" / "cases.json",
+        layout.mountinfo,
         taxonomy_codes,
         errors,
     )
     counts["dirlock_cases"] = _validate_dirlock_fixtures(
-        root / "fixtures" / "dirlock" / "cases.json",
+        layout.dirlock,
         taxonomy_codes,
         errors,
     )
-    counts["schedules"] = _validate_schedules_fixtures(
-        root / "fixtures" / "schedules" / "schedules.json",
+    sched_count = _validate_schedules_fixtures(
+        layout.schedules,
         taxonomy_codes,
         errors,
     )
+    counts["schedules"] = sched_count
+    counts["cataloged_schedules"] = sched_count
 
     return SelfCheckResult(
         ok=len(errors) == 0,
@@ -2449,6 +3211,108 @@ def _restore_tree_permissions(root: Path) -> None:
                     pass
 
 
+def _chmod_tree_readonly(root: Path) -> None:
+    """Apply permission-enforced read-only bits (0555 dirs, 0444 files) bottom-up."""
+    if not root.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+        dp = Path(dirpath)
+        for name in filenames:
+            p = dp / name
+            if not p.is_symlink():
+                os.chmod(p, 0o444)
+        for name in dirnames:
+            p = dp / name
+            if not p.is_symlink():
+                os.chmod(p, 0o555)
+        if not dp.is_symlink():
+            os.chmod(dp, 0o555)
+
+
+def _snapshot_tree(root: Path) -> dict[str, tuple[str, int, str, int]]:
+    """Capture a full recursive tree snapshot: relpath -> (kind, size, digest_or_target, mode)."""
+    snap: dict[str, tuple[str, int, str, int]] = {}
+    if not root.exists() and not root.is_symlink():
+        return snap
+
+    def _record(path: Path, rel: str) -> None:
+        st = os.lstat(path)
+        mode = stat.S_IMODE(st.st_mode)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(path)
+            snap[rel] = ("symlink", len(target), target, mode)
+        elif stat.S_ISDIR(st.st_mode):
+            snap[rel] = ("dir", 0, "", mode)
+        elif stat.S_ISREG(st.st_mode):
+            raw = path.read_bytes()
+            snap[rel] = ("file", len(raw), hashlib.sha256(raw).hexdigest(), mode)
+        else:
+            snap[rel] = ("other", int(st.st_size), "", mode)
+
+    _record(root, ".")
+    if root.is_symlink() or not root.is_dir():
+        return snap
+
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        dp = Path(dirpath)
+        for name in dirnames:
+            p = dp / name
+            rel = p.relative_to(root).as_posix()
+            _record(p, rel)
+        for name in filenames:
+            p = dp / name
+            rel = p.relative_to(root).as_posix()
+            _record(p, rel)
+    return snap
+
+
+def _diff_tree_snapshots(
+    before: Mapping[str, tuple[str, int, str, int]],
+    after: Mapping[str, tuple[str, int, str, int]],
+    *,
+    allow_wal_ro_sidecars: bool = False,
+) -> list[str]:
+    """Compare two recursive tree snapshots and describe any created/deleted/modified entries.
+
+    When ``allow_wal_ro_sidecars=True`` (for coordinated SQLite ``mode=ro`` reads on a
+    live ``wal`` store), SQLite's ephemeral ``data.sqlite-shm`` and 0-byte
+    ``data.sqlite-wal`` coordination files are permitted; ANY non-empty ``-wal`` write
+    or ANY change to ``data.sqlite``, ``fsqlite.json``, ``blobs/``, ``leases/``,
+    ``locks/``, or any other entry fails immediately.
+    """
+    def _is_allowed_wal_sidecar(rel: str, entry: tuple[str, int, str, int] | None) -> bool:
+        if not allow_wal_ro_sidecars:
+            return False
+        name = rel.rsplit("/", 1)[-1]
+        if name == "data.sqlite-shm":
+            return entry is None or entry[0] == "file"
+        if name == "data.sqlite-wal":
+            return entry is None or (entry[0] == "file" and entry[1] == 0)
+        return False
+
+    diffs: list[str] = []
+    before_keys = set(before.keys())
+    after_keys = set(after.keys())
+    for added in sorted(after_keys - before_keys):
+        if _is_allowed_wal_sidecar(added, after[added]):
+            continue
+        diffs.append(f"read-only mutation: created {added!r} ({after[added][0]})")
+    for removed in sorted(before_keys - after_keys):
+        if _is_allowed_wal_sidecar(removed, None):
+            continue
+        diffs.append(f"read-only mutation: deleted {removed!r} ({before[removed][0]})")
+    for common in sorted(before_keys & after_keys):
+        if before[common] != after[common]:
+            if _is_allowed_wal_sidecar(common, after[common]):
+                continue
+            diffs.append(
+                f"read-only mutation: modified {common!r}: before={before[common]}, after={after[common]}"
+            )
+    return diffs
+
+
 def _write_json_file(path: Path, obj: Mapping[str, Any], mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
@@ -2471,12 +3335,21 @@ def _create_sqlite_db(
     meta_store_id_override: str | None = None,
     include_revision: bool = True,
     include_blob_refs: bool = False,
+    blob_refs_registry_version: int = 1,
+    blob_refs_bad_target: tuple[str, str] | None = None,
     cas_blob_hashes: Sequence[str] = (),
+    corrupt_app_table_btree: bool = False,
+    inject_caller_fk_violation: bool = False,
+    seed_items: Sequence[tuple[int, str]] = (),
 ) -> None:
     """Create a genuine f2.0 SQLite database file with stdlib sqlite3."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    app_payload_rootpage: int | None = None
+    page_size: int = 4096
+
     conn = sqlite3.connect(str(db_path), isolation_level=None)
     try:
+        conn.execute("PRAGMA page_size = 4096;")
         conn.execute(f"PRAGMA journal_mode = {journal_mode};")
         conn.execute(f"PRAGMA application_id = {app_id};")
         conn.execute(f"PRAGMA user_version = {user_version};")
@@ -2516,18 +3389,54 @@ def _create_sqlite_db(
                 "VALUES (1, ?, 0, 0);",
                 (str(uuid.uuid4()),),
             )
-        if include_blob_refs or blobs_mode == "cas":
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS fsqlite_blob_refs (
-                    registry_version INTEGER NOT NULL CHECK (registry_version = 1),
-                    table_name TEXT NOT NULL,
-                    column_name TEXT NOT NULL,
-                    nullable INTEGER NOT NULL CHECK (nullable IN (0, 1)),
-                    PRIMARY KEY (table_name, column_name)
-                );
-                """
-            )
+        if include_blob_refs:
+            if blob_refs_registry_version == 1:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS fsqlite_blob_refs (
+                        registry_version INTEGER NOT NULL CHECK (registry_version = 1),
+                        table_name TEXT NOT NULL,
+                        column_name TEXT NOT NULL,
+                        nullable INTEGER NOT NULL CHECK (nullable IN (0, 1)),
+                        PRIMARY KEY (table_name, column_name)
+                    );
+                    """
+                )
+            else:
+                # Allow non-1 registry_version for A14 negative validation fixture.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS fsqlite_blob_refs (
+                        registry_version INTEGER NOT NULL,
+                        table_name TEXT NOT NULL,
+                        column_name TEXT NOT NULL,
+                        nullable INTEGER NOT NULL CHECK (nullable IN (0, 1)),
+                        PRIMARY KEY (table_name, column_name)
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS items (
+                        id INTEGER PRIMARY KEY,
+                        blob_sha256 TEXT
+                    );
+                    """
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO fsqlite_blob_refs"
+                    "(registry_version, table_name, column_name, nullable) "
+                    "VALUES (?, 'items', 'blob_sha256', 1);",
+                    (blob_refs_registry_version,),
+                )
+            if blob_refs_bad_target is not None:
+                bad_table, bad_col = blob_refs_bad_target
+                conn.execute(
+                    "INSERT OR REPLACE INTO fsqlite_blob_refs"
+                    "(registry_version, table_name, column_name, nullable) "
+                    "VALUES (1, ?, ?, 1);",
+                    (bad_table, bad_col),
+                )
             if cas_blob_hashes:
                 conn.execute(
                     """
@@ -2547,11 +3456,79 @@ def _create_sqlite_db(
                         "INSERT INTO items(id, blob_sha256) VALUES (?, ?);",
                         (idx, digest),
                     )
+        if seed_items:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sealed_records (
+                    id INTEGER PRIMARY KEY,
+                    label TEXT NOT NULL
+                );
+                """
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO sealed_records(id, label) VALUES (?, ?);",
+                [(int(k), str(v)) for k, v in seed_items],
+            )
+        if corrupt_app_table_btree:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_payload (
+                    id INTEGER PRIMARY KEY,
+                    body TEXT NOT NULL
+                );
+                """
+            )
+            for idx in range(1, 33):
+                conn.execute(
+                    "INSERT INTO app_payload(id, body) VALUES (?, ?);",
+                    (idx, f"payload-row-{idx:03d}-" + ("x" * 512)),
+                )
         conn.execute("COMMIT;")
+
+        if inject_caller_fk_violation:
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute("CREATE TABLE IF NOT EXISTS fk_parents (id INTEGER PRIMARY KEY);")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fk_children (
+                    id INTEGER PRIMARY KEY,
+                    parent_id INTEGER REFERENCES fk_parents(id)
+                );
+                """
+            )
+            conn.execute("INSERT INTO fk_children(id, parent_id) VALUES (1, 999);")
+            conn.execute("COMMIT;")
+
+        if corrupt_app_table_btree:
+            ps_row = conn.execute("PRAGMA page_size;").fetchone()
+            if ps_row:
+                page_size = int(ps_row[0])
+            rp_row = conn.execute(
+                "SELECT rootpage FROM sqlite_master WHERE type='table' AND name='app_payload';"
+            ).fetchone()
+            if rp_row:
+                app_payload_rootpage = int(rp_row[0])
+
         if journal_mode.upper() == "WAL":
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
     finally:
         conn.close()
+
+    # A14: Surgically corrupt ONLY app_payload's B-tree page while keeping the
+    # 100-byte SQLite header, application_id, fsqlite_meta (and its autoindex),
+    # and fsqlite_revision completely intact so structural checks pass and
+    # PRAGMA quick_check fails cleanly.
+    if corrupt_app_table_btree and app_payload_rootpage is not None and app_payload_rootpage >= 2:
+        raw = bytearray(db_path.read_bytes())
+        page_start = (app_payload_rootpage - 1) * page_size
+        if page_start >= 100 and page_start + 64 <= len(raw):
+            # Overwrite B-tree page type byte and cell pointer header with invalid bytes.
+            raw[page_start] = 0xFF
+            for pos in range(page_start + 1, page_start + 64):
+                raw[pos] ^= 0xAA
+            db_path.write_bytes(bytes(raw))
+
     try:
         os.chmod(db_path, 0o600)
     except OSError:
@@ -2570,6 +3547,14 @@ def materialize_wal_store(
     write_db: bool = True,
     meta_store_id_override: str | None = None,
     cas_payloads: Sequence[bytes] = (),
+    omit_blob_refs_table: bool = False,
+    blob_refs_registry_version: int = 1,
+    blob_refs_bad_target: tuple[str, str] | None = None,
+    drop_cas_blob: bool = False,
+    tamper_cas_blob: bool = False,
+    corrupt_app_table_btree: bool = False,
+    inject_caller_fk_violation: bool = False,
+    seed_items: Sequence[tuple[int, str]] = (),
 ) -> dict[str, Any]:
     """Materialize a minimal valid (or fault-injected) f2.0 WAL store directory."""
     sid = store_id or str(uuid.uuid4())
@@ -2578,6 +3563,7 @@ def materialize_wal_store(
     (store_dir / "locks").mkdir(mode=0o700, exist_ok=True)
 
     blob_hashes: list[str] = []
+    blob_files: list[Path] = []
     if blobs_mode == "cas":
         (store_dir / "blobs" / "cas").mkdir(parents=True, exist_ok=True)
         (store_dir / "blobs" / ".trash").mkdir(parents=True, exist_ok=True)
@@ -2589,6 +3575,7 @@ def materialize_wal_store(
             blob_file.write_bytes(payload)
             os.chmod(blob_file, 0o600)
             blob_hashes.append(digest)
+            blob_files.append(blob_file)
     elif blobs_mode == "cache":
         (store_dir / "blobs" / "cache").mkdir(parents=True, exist_ok=True)
         (store_dir / "blobs" / ".trash").mkdir(parents=True, exist_ok=True)
@@ -2613,9 +3600,23 @@ def materialize_wal_store(
             user_version=user_version,
             journal_mode="WAL",
             meta_store_id_override=meta_store_id_override,
-            include_blob_refs=(blobs_mode == "cas"),
+            include_blob_refs=(blobs_mode == "cas" and not omit_blob_refs_table),
+            blob_refs_registry_version=blob_refs_registry_version,
+            blob_refs_bad_target=blob_refs_bad_target,
             cas_blob_hashes=blob_hashes,
+            corrupt_app_table_btree=corrupt_app_table_btree,
+            inject_caller_fk_violation=inject_caller_fk_violation,
+            seed_items=seed_items,
         )
+
+    if drop_cas_blob and blob_files:
+        blob_files[0].unlink()
+    elif tamper_cas_blob and blob_files:
+        raw_blob = bytearray(blob_files[0].read_bytes())
+        if raw_blob:
+            raw_blob[0] ^= 0xFF
+        blob_files[0].write_bytes(bytes(raw_blob))
+        os.chmod(blob_files[0], 0o600)
 
     if write_descriptor:
         _write_json_file(store_dir / "fsqlite.json", descriptor)
@@ -2635,6 +3636,8 @@ def materialize_snapshot_store(
     corrupt_head_sha256: bool = False,
     user_version: int = 0,
     write_descriptor: bool = True,
+    seed_items: Sequence[tuple[int, str]] = (),
+    cas_payloads: Sequence[bytes] = (),
 ) -> dict[str, Any]:
     """Materialize a minimal valid (or fault-injected) f2.0 snapshot store directory."""
     sid = store_id or str(uuid.uuid4())
@@ -2646,6 +3649,19 @@ def materialize_snapshot_store(
     commits_dir.mkdir(mode=0o700, exist_ok=True)
     snapshots_dir.mkdir(mode=0o700, exist_ok=True)
     locks_dir.mkdir(mode=0o700, exist_ok=True)
+
+    blob_hashes: list[str] = []
+    if blobs_mode == "cas":
+        (store_dir / "blobs" / "cas").mkdir(parents=True, exist_ok=True)
+        (store_dir / "blobs" / ".trash").mkdir(parents=True, exist_ok=True)
+        for payload in cas_payloads:
+            digest = hashlib.sha256(payload).hexdigest()
+            shard_dir = store_dir / "blobs" / "cas" / digest[:2]
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            blob_file = shard_dir / digest
+            blob_file.write_bytes(payload)
+            os.chmod(blob_file, 0o600)
+            blob_hashes.append(digest)
 
     reclaim_set = set(reclaim_generations)
     prev_snapshot: str | None = None
@@ -2664,10 +3680,20 @@ def materialize_snapshot_store(
             journal_mode="DELETE",
             include_revision=False,
             include_blob_refs=(blobs_mode == "cas"),
+            cas_blob_hashes=blob_hashes,
+            seed_items=seed_items,
         )
         raw_bytes = snap_path.read_bytes()
         digest = hashlib.sha256(raw_bytes).hexdigest()
         byte_len = len(raw_bytes)
+
+        # A13: Isolate checksum failure cleanly from structural corruption by
+        # keeping the SQLite snapshot 100% intact (all 4 indexed fsqlite_meta
+        # lookups, size_bytes, and PRAGMA quick_check pass) and mutating ONLY
+        # the manifest's sha256 to a different valid 64-hex digest.
+        manifest_digest = digest
+        if gen == generations and corrupt_head_sha256:
+            manifest_digest = ("0" if digest[0] != "0" else "1") + digest[1:]
 
         manifest = {
             "version": gen,
@@ -2676,7 +3702,7 @@ def materialize_snapshot_store(
             "parent_snapshot": prev_snapshot,
             "store_id": sid,
             "schema_version": user_version,
-            "sha256": digest,
+            "sha256": manifest_digest,
             "bytes": byte_len,
             "created_at": "2026-12-15T23:00:00.000Z",
             "writer_id": f"conformance:1:{attempt_id[:8]}",
@@ -2685,16 +3711,8 @@ def materialize_snapshot_store(
 
         if gen in reclaim_set and gen < generations:
             snap_path.unlink()
-        if gen == generations:
-            if drop_head_snapshot:
-                snap_path.unlink()
-            elif corrupt_head_sha256:
-                # Flip one trailing byte keeping exact st_size == manifest.bytes
-                # so structural size/header checks pass while deep SHA-256 fails.
-                mutated = bytearray(raw_bytes)
-                mutated[-1] ^= 0xFF
-                snap_path.write_bytes(bytes(mutated))
-                os.chmod(snap_path, 0o600)
+        if gen == generations and drop_head_snapshot:
+            snap_path.unlink()
 
         prev_snapshot = snap_name
 
@@ -2941,10 +3959,12 @@ def _materialize_declarative_recipe(
     recipe: Mapping[str, Any],
     root_dir: Path,
     conformance_dir: Path,
+    *,
+    strict_json_dir: Path | None = None,
 ) -> Path:
     """Materialize a recognition directory recipe into root_dir and return target path."""
     store_dir = root_dir / "store"
-    strict_json_dir = conformance_dir / "fixtures" / "strict-json"
+    resolved_sj_dir = strict_json_dir or (conformance_dir / "fixtures" / "strict-json")
     recipe_id = str(
         recipe.get("recipe")
         or recipe.get("setup_kind")
@@ -2982,7 +4002,17 @@ def _materialize_declarative_recipe(
         store_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(store_dir, 0o700)
 
-        # Optional legacy `base_engine` / `engine` shortcuts.
+        raw_cas_payloads = setup.get("cas_payloads") or ()
+        cas_payload_bytes = [
+            p.encode("utf-8") if isinstance(p, str) else bytes(p)
+            for p in raw_cas_payloads
+        ]
+        bad_target_raw = setup.get("blob_refs_bad_target")
+        bad_target: tuple[str, str] | None = None
+        if isinstance(bad_target_raw, (list, tuple)) and len(bad_target_raw) == 2:
+            bad_target = (str(bad_target_raw[0]), str(bad_target_raw[1]))
+
+        # Optional `base_engine` / `engine` shortcuts.
         base_engine = setup.get("base_engine") or setup.get("engine")
         if base_engine == "wal":
             materialize_wal_store(
@@ -2993,6 +4023,14 @@ def _materialize_declarative_recipe(
                 write_descriptor=bool(setup.get("write_descriptor", True)),
                 write_db=bool(setup.get("write_db", True)),
                 meta_store_id_override=setup.get("meta_store_id_override"),
+                cas_payloads=cas_payload_bytes,
+                omit_blob_refs_table=bool(setup.get("omit_blob_refs_table", False)),
+                blob_refs_registry_version=int(setup.get("blob_refs_registry_version", 1)),
+                blob_refs_bad_target=bad_target,
+                drop_cas_blob=bool(setup.get("drop_cas_blob", False)),
+                tamper_cas_blob=bool(setup.get("tamper_cas_blob", False)),
+                corrupt_app_table_btree=bool(setup.get("corrupt_app_table_btree", False)),
+                inject_caller_fk_violation=bool(setup.get("inject_caller_fk_violation", False)),
             )
         elif base_engine == "snapshot":
             materialize_snapshot_store(
@@ -3004,6 +4042,7 @@ def _materialize_declarative_recipe(
                 drop_head_snapshot=bool(setup.get("drop_head_snapshot", False)),
                 corrupt_head_sha256=bool(setup.get("corrupt_head_sha256", False)),
                 write_descriptor=bool(setup.get("write_descriptor", True)),
+                cas_payloads=cas_payload_bytes,
             )
 
         for d in setup.get("dirs", []) or []:
@@ -3020,7 +4059,7 @@ def _materialize_declarative_recipe(
                 os.chmod(dest, 0o600)
 
         for rel, src in (setup.get("raw_fixture_copies") or {}).items():
-            src_path = _resolve_fixture_file(str(src), strict_json_dir, conformance_dir)
+            src_path = _resolve_fixture_file(str(src), resolved_sj_dir, conformance_dir)
             dest = store_dir / str(rel)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(src_path.read_bytes())
@@ -3206,58 +4245,553 @@ def _materialize_declarative_recipe(
 
 
 # ---------------------------------------------------------------------------
-# Envelope Assertion Helpers (C14, D6, D7)
+# Schema-Driven Envelope Validation & Normalization Assertion Helpers (A11, C14, D6, D7, E11)
 # ---------------------------------------------------------------------------
+
+_DEFAULT_CLI_ENVELOPES_CACHE: dict[str, Any] | None = None
+_DEFAULT_TAXONOMY_CODES_CACHE: dict[str, tuple[str | None, int | None]] | None = None
+
+
+def _get_default_cli_envelopes() -> dict[str, Any]:
+    global _DEFAULT_CLI_ENVELOPES_CACHE
+    if _DEFAULT_CLI_ENVELOPES_CACHE is None:
+        _DEFAULT_CLI_ENVELOPES_CACHE = load_json_strict(
+            DEFAULT_CONFORMANCE_DIR / "schemas" / "cli-envelopes.json"
+        )
+    return _DEFAULT_CLI_ENVELOPES_CACHE
+
+
+def _get_default_taxonomy_codes() -> dict[str, tuple[str | None, int | None]]:
+    global _DEFAULT_TAXONOMY_CODES_CACHE
+    if _DEFAULT_TAXONOMY_CODES_CACHE is None:
+        tax = load_json_strict(
+            DEFAULT_CONFORMANCE_DIR / "schemas" / "error-taxonomy.json"
+        )
+        _DEFAULT_TAXONOMY_CODES_CACHE = _extract_error_taxonomy_codes(tax)
+    return _DEFAULT_TAXONOMY_CODES_CACHE
+
+
+def _matches_json_type(val: Any, type_name: str) -> bool:
+    if type_name == "null":
+        return val is None
+    if type_name == "boolean":
+        return isinstance(val, bool)
+    if type_name == "integer":
+        return _is_exact_int(val)
+    if type_name == "number":
+        return _is_finite_number(val)
+    if type_name == "string":
+        return isinstance(val, str)
+    if type_name == "object":
+        return isinstance(val, dict)
+    if type_name == "array":
+        return isinstance(val, list)
+    return False
+
+
+def _validate_error_object_strict(
+    err_obj: Any,
+    taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    field_path: str,
+    diffs: list[str],
+) -> None:
+    """Strictly validate an f2.0 error object (exact 4 keys, known code, matching name, non-empty message)."""
+    if not isinstance(err_obj, dict):
+        diffs.append(f"{field_path}: must be an object, got {type(err_obj).__name__}")
+        return
+    req_set = set(ERROR_OBJECT_REQUIRED_KEYS)
+    missing = sorted(req_set - set(err_obj.keys()))
+    extra = sorted(set(err_obj.keys()) - req_set)
+    for mk in missing:
+        diffs.append(f"{field_path}.{mk}: missing required key {mk!r}")
+    for ek in extra:
+        diffs.append(f"{field_path}.{ek}: unexpected key {ek!r}")
+
+    code = err_obj.get("code")
+    if not isinstance(code, str) or not code.strip():
+        diffs.append(f"{field_path}.code: must be a non-empty string, got {code!r}")
+    elif code not in taxonomy_codes:
+        diffs.append(
+            f"{field_path}.code: unknown error code {code!r} not in error-taxonomy.json"
+        )
+    else:
+        exp_name, _ = taxonomy_codes[code]
+        obs_name = err_obj.get("name")
+        if not isinstance(obs_name, str) or not obs_name.strip():
+            diffs.append(f"{field_path}.name: must be a non-empty string, got {obs_name!r}")
+        elif exp_name is not None and obs_name != exp_name:
+            diffs.append(
+                f"{field_path}.name={obs_name!r}, expected {exp_name!r} for code {code!r}"
+            )
+
+    if "name" in err_obj and (not isinstance(err_obj["name"], str) or not err_obj["name"].strip()):
+        if not any(f"{field_path}.name:" in d for d in diffs):
+            diffs.append(
+                f"{field_path}.name: must be a non-empty string, got {err_obj['name']!r}"
+            )
+
+    msg = err_obj.get("message")
+    if not isinstance(msg, str) or not msg.strip():
+        diffs.append(f"{field_path}.message: must be a non-empty string, got {msg!r}")
+
+    details = err_obj.get("details")
+    if not isinstance(details, dict):
+        diffs.append(
+            f"{field_path}.details: must be an object, got {type(details).__name__}"
+        )
+    else:
+        if code == "UNSUPPORTED_FORMAT":
+            fmt = details.get("format")
+            if not isinstance(fmt, str) or not fmt:
+                diffs.append(
+                    f"{field_path}.details.format: UNSUPPORTED_FORMAT requires non-empty string 'format'"
+                )
+        elif code == "COMMIT_OUTCOME_UNKNOWN":
+            aid = details.get("attempt_id")
+            ver = details.get("version")
+            if not isinstance(aid, str) or not UUID4_RE.match(aid):
+                diffs.append(
+                    f"{field_path}.details.attempt_id: COMMIT_OUTCOME_UNKNOWN requires UUIDv4 'attempt_id'"
+                )
+            if not _is_exact_int(ver) or ver < 1:
+                diffs.append(
+                    f"{field_path}.details.version: COMMIT_OUTCOME_UNKNOWN requires exact int >= 1 'version'"
+                )
+
+
+def _validate_schema_field(
+    val: Any,
+    spec: Mapping[str, Any],
+    shared_objects: Mapping[str, Any],
+    taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    field_path: str,
+    diffs: list[str],
+) -> None:
+    """Validate a single JSON value strictly against a cli-envelopes.json field schema."""
+    if isinstance(val, float) and not math.isfinite(val):
+        diffs.append(f"{field_path}: non-finite float {val!r} is forbidden")
+        return
+
+    allowed_raw = spec.get("type")
+    if allowed_raw is not None:
+        allowed_types = [allowed_raw] if isinstance(allowed_raw, str) else list(allowed_raw)
+        if not any(_matches_json_type(val, t) for t in allowed_types):
+            diffs.append(
+                f"{field_path}: expected JSON type {allowed_types}, "
+                f"got {type(val).__name__} ({val!r})"
+            )
+            return
+
+    if "const" in spec and not _strict_json_equal(val, spec["const"]):
+        diffs.append(f"{field_path}: expected const {spec['const']!r}, got {val!r}")
+        return
+
+    if "enum" in spec:
+        enum_vals = spec["enum"]
+        if isinstance(enum_vals, list) and not any(
+            _strict_json_equal(val, ev) for ev in enum_vals
+        ):
+            diffs.append(
+                f"{field_path}: invalid value {val!r}; expected one of {enum_vals!r}"
+            )
+            return
+
+    if val is None:
+        return
+
+    if isinstance(val, str):
+        min_len = spec.get("min_length")
+        if _is_exact_int(min_len) and len(val.strip() if field_path.endswith(".message") else val) < min_len:
+            diffs.append(f"{field_path}: string shorter than min_length {min_len}")
+        pat = spec.get("pattern")
+        if isinstance(pat, str) and not re.match(pat, val):
+            diffs.append(f"{field_path}: value {val!r} does not match pattern {pat!r}")
+
+    if _is_finite_number(val):
+        minimum = spec.get("minimum")
+        if _is_finite_number(minimum) and val < minimum:
+            diffs.append(f"{field_path}: value {val!r} is below minimum {minimum!r}")
+
+    # Resolve shared_objects reference if present.
+    ref = spec.get("ref")
+    if isinstance(ref, str) and ref.startswith("shared_objects."):
+        ref_name = ref.split(".", 1)[1]
+        if ref_name == "error":
+            _validate_error_object_strict(val, taxonomy_codes, field_path, diffs)
+            return
+        ref_spec = shared_objects.get(ref_name)
+        if isinstance(ref_spec, Mapping):
+            _validate_schema_field(
+                val, ref_spec, shared_objects, taxonomy_codes, field_path, diffs
+            )
+            if ref_name == "descriptor" and isinstance(val, dict):
+                if val.get("durability") == "cache" and val.get("blobs_mode") == "cas":
+                    diffs.append(
+                        f"{field_path}: forbidden descriptor combination durability='cache' with blobs_mode='cas' (E12)"
+                    )
+            return
+
+    if isinstance(val, dict):
+        req_keys = spec.get("required_keys")
+        fields_map = spec.get("fields")
+        if isinstance(req_keys, list):
+            req_set = {str(k) for k in req_keys}
+            for mk in sorted(req_set - set(val.keys())):
+                diffs.append(f"{field_path}.{mk}: missing required key {mk!r}")
+            if spec.get("additional_properties", False) is False:
+                for ek in sorted(set(val.keys()) - req_set):
+                    diffs.append(f"{field_path}.{ek}: unexpected key {ek!r}")
+        if isinstance(fields_map, Mapping):
+            for fk, fspec in fields_map.items():
+                if fk in val and isinstance(fspec, Mapping):
+                    _validate_schema_field(
+                        val[fk],
+                        fspec,
+                        shared_objects,
+                        taxonomy_codes,
+                        f"{field_path}.{fk}",
+                        diffs,
+                    )
+
+    if isinstance(val, list):
+        item_spec = spec.get("items")
+        if isinstance(item_spec, Mapping):
+            for idx, item in enumerate(val):
+                _validate_schema_field(
+                    item,
+                    item_spec,
+                    shared_objects,
+                    taxonomy_codes,
+                    f"{field_path}[{idx}]",
+                    diffs,
+                )
+
+
+def _validate_envelope_against_schema(
+    envelope: Any,
+    *,
+    command: str,
+    cli_envelopes_schema: Mapping[str, Any],
+    taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+) -> list[str]:
+    """Strictly validate raw CLI JSON response against conformance/schemas/cli-envelopes.json BEFORE normalization (A11)."""
+    diffs: list[str] = []
+    if not isinstance(envelope, dict):
+        return [f"stdout JSON root must be an object, got {type(envelope).__name__}"]
+
+    shared_objects = cli_envelopes_schema.get("shared_objects") or {}
+    commands = cli_envelopes_schema.get("commands") or {}
+    cmd_spec = commands.get(command)
+    if not isinstance(cmd_spec, Mapping):
+        return [f"cli-envelopes.json has no schema for command {command!r}"]
+
+    if cmd_spec.get("extends") == "store_command_base_envelope":
+        base = cli_envelopes_schema.get("store_command_base_envelope") or {}
+        base_req = list(base.get("required_top_level_keys") or STORE_ENVELOPE_REQUIRED_KEYS)
+        base_fields = base.get("field_types") or {}
+        add_fields = cmd_spec.get("additional_fields") or {}
+        expected_keys = set(base_req) | set(add_fields.keys())
+        field_specs: dict[str, Any] = {**base_fields, **add_fields}
+    else:
+        expected_keys = set(cmd_spec.get("required_top_level_keys") or [])
+        field_specs = dict(cmd_spec.get("field_types") or {})
+
+    for mk in sorted(expected_keys - set(envelope.keys())):
+        diffs.append(f"{mk}: missing required top-level key {mk!r} (C14 no-omitted-keys)")
+    for ek in sorted(set(envelope.keys()) - expected_keys):
+        diffs.append(f"{ek}: unexpected top-level key {ek!r}")
+
+    for key, fspec in field_specs.items():
+        if key in envelope and isinstance(fspec, Mapping):
+            _validate_schema_field(
+                envelope[key],
+                fspec,
+                shared_objects,
+                taxonomy_codes,
+                key,
+                diffs,
+            )
+
+    # Non-empty path check.
+    if isinstance(envelope.get("path"), str) and not envelope["path"].strip():
+        diffs.append("path: must be a non-empty string")
+
+    if command == "fsinspect":
+        ok_val = envelope.get("ok")
+        if envelope.get("store") is not None:
+            diffs.append(
+                f"store: must ALWAYS be null on strictly mount-only fsinspect (E11), got {envelope.get('store')!r}"
+            )
+        if ok_val is True:
+            if not isinstance(envelope.get("resolved_ancestor"), str) or not envelope["resolved_ancestor"].strip():
+                diffs.append("resolved_ancestor: must be a non-empty string on fsinspect exit 0")
+            if not isinstance(envelope.get("path_exists"), bool):
+                diffs.append("path_exists: must be a boolean on fsinspect exit 0")
+            if not isinstance(envelope.get("mount"), dict):
+                diffs.append("mount: must be an object on fsinspect exit 0")
+            if not isinstance(envelope.get("relocation"), dict):
+                diffs.append("relocation: must be an object on fsinspect exit 0")
+            if envelope.get("error") is not None:
+                diffs.append(f"error: must be null on fsinspect exit 0, got {envelope.get('error')!r}")
+        elif ok_val is False:
+            for null_key in ("resolved_ancestor", "path_exists", "mount", "relocation", "store"):
+                if envelope.get(null_key) is not None:
+                    diffs.append(
+                        f"{null_key}: must be null on fsinspect error, got {envelope.get(null_key)!r}"
+                    )
+            if not isinstance(envelope.get("error"), dict):
+                diffs.append("error: must be a full error object on fsinspect exit 1")
+        return diffs
+
+    # Store command state-specific nullability from store_command_base_envelope.state_matrix.
+    base = cli_envelopes_schema.get("store_command_base_envelope") or {}
+    state_matrix = base.get("state_matrix") or {}
+    state = envelope.get("state")
+    if isinstance(state, str) and isinstance(state_matrix.get(state), Mapping):
+        st_spec = state_matrix[state]
+        if "ok" in st_spec and envelope.get("ok") is not st_spec["ok"]:
+            diffs.append(
+                f"ok={envelope.get('ok')!r}, state {state!r} requires ok={st_spec['ok']!r}"
+            )
+        # Depth nullability / allowed values for this state.
+        st_depths = st_spec.get("depth")
+        if isinstance(st_depths, list) and not any(
+            _strict_json_equal(envelope.get("depth"), d) for d in st_depths
+        ):
+            diffs.append(
+                f"depth={envelope.get('depth')!r}, state {state!r} requires one of {st_depths!r}"
+            )
+        # effective_path, relocated, sharing_scope nullability.
+        for fname, spec_key in (
+            ("effective_path", "effective_path_type"),
+            ("relocated", "relocated_type"),
+            ("sharing_scope", "sharing_scope_type"),
+        ):
+            if spec_key in st_spec:
+                t_spec = st_spec[spec_key]
+                allowed = [t_spec] if isinstance(t_spec, str) else (["null"] if t_spec is None else list(t_spec))
+                val = envelope.get(fname)
+                if not any(_matches_json_type(val, t) for t in allowed):
+                    diffs.append(
+                        f"{fname}: state {state!r} requires type {allowed}, got {type(val).__name__} ({val!r})"
+                    )
+                elif fname == "effective_path" and isinstance(val, str) and not val.strip():
+                    diffs.append("effective_path: must be a non-empty string when non-null")
+
+        # Descriptor nullability.
+        desc_policy = st_spec.get("descriptor")
+        desc_val = envelope.get("descriptor")
+        if desc_policy is None and desc_val is not None:
+            diffs.append(
+                f"descriptor: state {state!r} requires null, got {type(desc_val).__name__}"
+            )
+        elif desc_policy == "object" and not isinstance(desc_val, dict):
+            diffs.append(
+                f"descriptor: state {state!r} requires descriptor object, got {desc_val!r}"
+            )
+
+        # Checks nullability.
+        checks_val = envelope.get("checks")
+        if st_spec.get("checks_policy") == "all_six_null" and isinstance(checks_val, dict):
+            non_null = {k: v for k, v in checks_val.items() if v is not None}
+            if non_null:
+                diffs.append(
+                    f"checks: state {state!r} requires all 6 checks keys to be null, got non-null {non_null}"
+                )
+
+        # Error object nullability & state match.
+        err_policy = st_spec.get("error")
+        err_val = envelope.get("error")
+        if err_policy is None:
+            if err_val is not None:
+                diffs.append(f"error: state {state!r} requires null, got {err_val!r}")
+        else:
+            if not isinstance(err_val, dict):
+                diffs.append(f"error: state {state!r} requires error object, got {err_val!r}")
+            elif isinstance(err_policy, Mapping):
+                if isinstance(err_policy.get("code"), str) and err_val.get("code") != err_policy["code"]:
+                    diffs.append(
+                        f"error.code={err_val.get('code')!r}, state {state!r} requires {err_policy['code']!r}"
+                    )
+                if isinstance(err_policy.get("name"), str) and err_val.get("name") != err_policy["name"]:
+                    diffs.append(
+                        f"error.name={err_val.get('name')!r}, state {state!r} requires {err_policy['name']!r}"
+                    )
+                if err_policy.get("required_code_source") == "operational_taxonomy":
+                    obs_code = err_val.get("code")
+                    if isinstance(obs_code, str) and obs_code in taxonomy_codes:
+                        _, tax_ec = taxonomy_codes[obs_code]
+                        if tax_ec is not None and tax_ec != 1:
+                            diffs.append(
+                                f"error.code={obs_code!r} has taxonomy exit_code={tax_ec}, "
+                                "expected operational error (exit_code=1)"
+                            )
+
+    # Command-specific semantic checks on healthy / non-healthy envelopes.
+    is_healthy = state == "healthy"
+    if is_healthy:
+        if "fixed_depth" in cmd_spec:
+            if not _strict_json_equal(envelope.get("depth"), cmd_spec["fixed_depth"]):
+                diffs.append(
+                    f"depth={envelope.get('depth')!r}, {command} requires depth={cmd_spec['fixed_depth']!r}"
+                )
+        elif "depth_on_healthy" in cmd_spec:
+            doh = cmd_spec["depth_on_healthy"]
+            allowed_doh = doh if isinstance(doh, list) else [doh]
+            if not any(_strict_json_equal(envelope.get("depth"), d) for d in allowed_doh):
+                diffs.append(
+                    f"depth={envelope.get('depth')!r}, {command} requires healthy depth in {allowed_doh!r}"
+                )
+
+    if command in ("stats", "compact", "gc", "seal"):
+        payload = envelope.get(command)
+        if is_healthy and not isinstance(payload, dict):
+            diffs.append(f"{command}: must be populated object on healthy exit 0, got {payload!r}")
+        elif not is_healthy and payload is not None:
+            diffs.append(f"{command}: must be null on non-healthy state {state!r}, got {payload!r}")
+
+    if command == "compact" and is_healthy and isinstance(envelope.get("compact"), dict):
+        comp = envelope["compact"]
+        chk = comp.get("checkpoint")
+        if isinstance(chk, dict) and all(
+            _is_exact_int(chk.get(k)) for k in ("busy", "log", "checkpointed")
+        ):
+            expected_complete = chk["busy"] == 0 and chk["checkpointed"] == chk["log"]
+            if comp.get("checkpoint_complete") is not expected_complete:
+                diffs.append(
+                    f"compact.checkpoint_complete={comp.get('checkpoint_complete')!r}, "
+                    f"expected {expected_complete!r} for checkpoint={chk!r}"
+                )
+
+    if command == "seal" and is_healthy and isinstance(envelope.get("seal"), dict):
+        seal_obj = envelope["seal"]
+        desc = envelope.get("descriptor")
+        if isinstance(desc, dict) and isinstance(desc.get("blobs_mode"), str):
+            exp_ext = desc["blobs_mode"] == "cas"
+            if seal_obj.get("has_external_blobs") is not exp_ext:
+                diffs.append(
+                    f"seal.has_external_blobs={seal_obj.get('has_external_blobs')!r}, "
+                    f"expected {exp_ext!r} for blobs_mode={desc['blobs_mode']!r}"
+                )
+            if exp_ext:
+                warns = seal_obj.get("warnings")
+                if not isinstance(warns, list) or len(warns) == 0 or not all(
+                    isinstance(w, str) and w.strip() for w in warns
+                ):
+                    diffs.append(
+                        "seal.warnings: must contain at least one non-empty warning when has_external_blobs is true"
+                    )
+
+    return diffs
 
 
 def _assert_store_envelope(
     envelope: Any,
     *,
+    command: str = "validate",
     expected_exit_code: int,
-    expected_state: str | None,
-    expected_error_code: str | None,
-    expected_depth: str | None = None,
-    expected_checks: Mapping[str, Any] | None = None,
-    expected_error_details: Mapping[str, Any] | None = None,
+    expected_state: Any = _UNSPECIFIED,
+    expected_error_code: Any = _UNSPECIFIED,
+    expected_depth: Any = _UNSPECIFIED,
+    expected_checks: Any = _UNSPECIFIED,
+    expected_error_details: Any = _UNSPECIFIED,
+    expected_descriptor: Any = _UNSPECIFIED,
     expected_descriptor_is_null: bool | None = None,
-    taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    expected_path: Any = _UNSPECIFIED,
+    expected_effective_path: Any = _UNSPECIFIED,
+    expected_relocated: Any = _UNSPECIFIED,
+    expected_sharing_scope: Any = _UNSPECIFIED,
+    expected_command_fields: Mapping[str, Any] | None = None,
+    taxonomy_codes: Mapping[str, tuple[str | None, int | None]] | None = None,
+    cli_envelopes_schema: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    """Assert f2.0 store command JSON envelope structural & semantic invariants."""
-    diffs: list[str] = []
+    """Assert f2.0 store command JSON envelope schema & deterministic fixture expectations (A11)."""
+    tax = taxonomy_codes if taxonomy_codes is not None else _get_default_taxonomy_codes()
+    schema = (
+        cli_envelopes_schema
+        if cli_envelopes_schema is not None
+        else _get_default_cli_envelopes()
+    )
+
+    # 1. Strict schema validation BEFORE normalization.
+    diffs = _validate_envelope_against_schema(
+        envelope,
+        command=command,
+        cli_envelopes_schema=schema,
+        taxonomy_codes=tax,
+    )
     if not isinstance(envelope, dict):
-        return [f"stdout JSON root must be an object, got {type(envelope).__name__}"]
+        return diffs
 
-    # C14: Every top-level key MUST be present (explicit null for unavailable fields).
-    for key in STORE_ENVELOPE_REQUIRED_KEYS:
-        if key not in envelope:
-            diffs.append(f"missing required top-level key {key!r} (C14 no-omitted-keys)")
-
+    # 2. Deterministic fixture expectations (using _UNSPECIFIED sentinel so explicit None asserts null!).
     expected_ok = expected_exit_code == 0
     if envelope.get("ok") is not expected_ok:
         diffs.append(f"ok={envelope.get('ok')!r}, expected {expected_ok!r}")
 
-    if expected_state is not None and envelope.get("state") != expected_state:
-        diffs.append(f"state={envelope.get('state')!r}, expected {expected_state!r}")
+    if expected_state is not _UNSPECIFIED:
+        if not _strict_json_equal(envelope.get("state"), expected_state):
+            diffs.append(f"state={envelope.get('state')!r}, expected {expected_state!r}")
 
-    if expected_depth is not None and envelope.get("depth") != expected_depth:
-        diffs.append(f"depth={envelope.get('depth')!r}, expected {expected_depth!r}")
+    if expected_depth is not _UNSPECIFIED:
+        if isinstance(expected_depth, (set, frozenset, tuple)):
+            if not any(_strict_json_equal(envelope.get("depth"), d) for d in expected_depth):
+                diffs.append(
+                    f"depth={envelope.get('depth')!r}, expected one of {list(expected_depth)!r}"
+                )
+        elif not _strict_json_equal(envelope.get("depth"), expected_depth):
+            diffs.append(f"depth={envelope.get('depth')!r}, expected {expected_depth!r}")
 
-    if not isinstance(envelope.get("path"), str) or not envelope["path"]:
-        diffs.append(f"path must be non-empty string, got {envelope.get('path')!r}")
+    if expected_path is not _UNSPECIFIED:
+        actual_path = envelope.get("path")
+        if expected_path is None:
+            if actual_path is not None:
+                diffs.append(f"path={actual_path!r}, expected null")
+        elif not isinstance(actual_path, str) or not _paths_match(actual_path, expected_path):
+            diffs.append(f"path={actual_path!r}, expected {str(expected_path)!r}")
 
-    # Checks object MUST always contain all 6 keys.
+    if expected_relocated is not _UNSPECIFIED:
+        if not _strict_json_equal(envelope.get("relocated"), expected_relocated):
+            diffs.append(
+                f"relocated={envelope.get('relocated')!r}, expected {expected_relocated!r}"
+            )
+
+    if expected_effective_path is not _UNSPECIFIED:
+        actual_eff = envelope.get("effective_path")
+        if expected_effective_path is None:
+            if actual_eff is not None:
+                diffs.append(f"effective_path={actual_eff!r}, expected null")
+        elif not isinstance(actual_eff, str) or not _paths_match(
+            actual_eff, expected_effective_path
+        ):
+            diffs.append(
+                f"effective_path={actual_eff!r}, expected {str(expected_effective_path)!r}"
+            )
+    elif (
+        expected_path is not _UNSPECIFIED
+        and expected_path is not None
+        and envelope.get("relocated") is False
+        and isinstance(envelope.get("effective_path"), str)
+    ):
+        if not _paths_match(envelope["effective_path"], expected_path):
+            diffs.append(
+                f"effective_path={envelope['effective_path']!r} disagrees with non-relocated path {str(expected_path)!r}"
+            )
+
+    if expected_sharing_scope is not _UNSPECIFIED:
+        if not _strict_json_equal(envelope.get("sharing_scope"), expected_sharing_scope):
+            diffs.append(
+                f"sharing_scope={envelope.get('sharing_scope')!r}, expected {expected_sharing_scope!r}"
+            )
+
+    # Strict type-aware checks comparison (0 != False, 1 != True).
     checks = envelope.get("checks")
-    if not isinstance(checks, dict):
-        diffs.append(f"checks must be an object with 6 keys, got {type(checks).__name__}")
-    else:
-        for ck in CHECKS_REQUIRED_KEYS:
-            if ck not in checks:
-                diffs.append(f"checks missing required key {ck!r} (C14 explicit-null)")
-        if expected_checks is not None:
+    if isinstance(checks, dict):
+        if expected_checks is not _UNSPECIFIED and expected_checks is not None:
             for ck, cval in expected_checks.items():
-                if checks.get(ck) != cval:
+                if not _strict_json_equal(checks.get(ck), cval):
                     diffs.append(
-                        f"checks.{ck}={checks.get(ck)!r}, expected {cval!r}"
+                        f"checks.{ck}={checks.get(ck)!r} ({type(checks.get(ck)).__name__}), "
+                        f"expected {cval!r} ({type(cval).__name__})"
                     )
         elif expected_exit_code in (1, 2, 4):
             non_null = {k: v for k, v in checks.items() if v is not None}
@@ -3267,79 +4801,73 @@ def _assert_store_envelope(
                     f"got non-null {non_null}"
                 )
 
-    # Descriptor assertions.
+    # Descriptor deterministic expectations.
     desc = envelope.get("descriptor")
     if expected_descriptor_is_null is True and desc is not None:
-        diffs.append(f"descriptor expected null, got {desc!r}")
+        diffs.append(f"descriptor={desc!r}, expected null")
     elif expected_descriptor_is_null is False and not isinstance(desc, dict):
-        diffs.append(f"descriptor expected object, got {desc!r}")
-    if expected_exit_code in (0, 3):
-        if not isinstance(desc, dict):
-            diffs.append(
-                f"descriptor must be a valid f2.0 object for exit {expected_exit_code}, got {desc!r}"
-            )
-        else:
-            for dk in DESCRIPTOR_REQUIRED_KEYS:
-                if dk not in desc:
-                    diffs.append(f"descriptor missing key {dk!r}")
-            if desc.get("format") != FORMAT_VERSION:
-                diffs.append(f"descriptor.format={desc.get('format')!r}, expected 'f2.0'")
-            if not _is_exact_int(desc.get("app_id")) or desc.get("app_id") != APP_ID:
-                diffs.append(
-                    f"descriptor.app_id={desc.get('app_id')!r}, expected exact int {APP_ID}"
-                )
-    elif expected_exit_code in (2, 4):
-        if desc is not None:
-            diffs.append(
-                f"descriptor must be null for exit {expected_exit_code}, got {desc!r}"
-            )
+        diffs.append(f"descriptor={desc!r}, expected object")
 
-    # Error object assertions.
+    if expected_descriptor is not _UNSPECIFIED:
+        if expected_descriptor is None:
+            if desc is not None:
+                diffs.append(f"descriptor={desc!r}, expected null")
+        elif isinstance(expected_descriptor, Mapping):
+            if not isinstance(desc, dict):
+                diffs.append(f"descriptor={desc!r}, expected object matching fixture")
+            else:
+                for dk, dv in expected_descriptor.items():
+                    if not _strict_json_equal(desc.get(dk), dv):
+                        diffs.append(
+                            f"descriptor.{dk}={desc.get(dk)!r}, expected {dv!r}"
+                        )
+
+    # Error expectations.
     err_obj = envelope.get("error")
     if expected_exit_code == 0:
         if err_obj is not None:
-            diffs.append(f"error must be null on exit 0, got {err_obj!r}")
+            diffs.append(f"error={err_obj!r}, expected null on exit 0")
     else:
-        if not isinstance(err_obj, dict):
-            diffs.append(f"error must be an object on exit {expected_exit_code}, got {err_obj!r}")
-        else:
-            for ek in ERROR_OBJECT_REQUIRED_KEYS:
-                if ek not in err_obj:
-                    diffs.append(f"error missing required key {ek!r}")
-            if expected_error_code is not None and err_obj.get("code") != expected_error_code:
+        if isinstance(err_obj, dict):
+            if expected_error_code is not _UNSPECIFIED and expected_error_code is not None:
+                if not _strict_json_equal(err_obj.get("code"), expected_error_code):
+                    diffs.append(
+                        f"error.code={err_obj.get('code')!r}, expected {expected_error_code!r}"
+                    )
+            if (
+                expected_error_details is not _UNSPECIFIED
+                and isinstance(expected_error_details, Mapping)
+                and isinstance(err_obj.get("details"), dict)
+            ):
+                for dk, dv in expected_error_details.items():
+                    if not _strict_json_equal(err_obj["details"].get(dk), dv):
+                        diffs.append(
+                            f"error.details.{dk}={err_obj['details'].get(dk)!r}, expected {dv!r}"
+                        )
+
+    # Command-specific deterministic expectations (info/stats/doctor/compact/gc/seal).
+    if expected_command_fields:
+        for dotted_key, expected_val in expected_command_fields.items():
+            cur: Any = envelope
+            parts = dotted_key.split(".")
+            found = True
+            for part in parts:
+                if isinstance(cur, Mapping) and part in cur:
+                    cur = cur[part]
+                else:
+                    found = False
+                    break
+            if not found:
+                diffs.append(f"{dotted_key}: missing expected field")
+                continue
+            if dotted_key.endswith(".dest") and isinstance(expected_val, (Path, str)):
+                if not isinstance(cur, str) or not _paths_match(cur, expected_val):
+                    diffs.append(f"{dotted_key}={cur!r}, expected {str(expected_val)!r}")
+            elif not _strict_json_equal(cur, expected_val):
                 diffs.append(
-                    f"error.code={err_obj.get('code')!r}, expected {expected_error_code!r}"
+                    f"{dotted_key}={cur!r} ({type(cur).__name__}), "
+                    f"expected {expected_val!r} ({type(expected_val).__name__})"
                 )
-            obs_code = err_obj.get("code")
-            if isinstance(obs_code, str) and obs_code in taxonomy_codes:
-                exp_name, _ = taxonomy_codes[obs_code]
-                if exp_name is not None and err_obj.get("name") != exp_name:
-                    diffs.append(
-                        f"error.name={err_obj.get('name')!r}, expected {exp_name!r}"
-                    )
-            msg = err_obj.get("message")
-            if not isinstance(msg, str) or not msg.strip():
-                diffs.append("error.message must be a non-empty string")
-            details = err_obj.get("details")
-            if not isinstance(details, dict):
-                diffs.append(f"error.details must be an object, got {type(details).__name__}")
-            else:
-                if obs_code == "UNSUPPORTED_FORMAT" and not isinstance(
-                    details.get("format"), str
-                ):
-                    diffs.append("UNSUPPORTED_FORMAT error.details must contain string 'format'")
-                elif obs_code == "COMMIT_OUTCOME_UNKNOWN" and (
-                    "attempt_id" not in details or "version" not in details
-                ):
-                    diffs.append(
-                        "COMMIT_OUTCOME_UNKNOWN error.details must contain 'attempt_id' and 'version'"
-                    )
-                if expected_error_details:
-                    for dk, dv in expected_error_details.items():
-                        if details.get(dk) != dv:
-                            diffs.append(
-                                f"error.details.{dk}={details.get(dk)!r}, expected {dv!r}"
-                            )
 
     return diffs
 
@@ -3348,82 +4876,148 @@ def _assert_fsinspect_envelope(
     envelope: Any,
     *,
     expected_exit_code: int,
-    expected_path_exists: bool | None,
-    expected_error_code: str | None = None,
+    expected_path_exists: Any = _UNSPECIFIED,
+    expected_error_code: Any = _UNSPECIFIED,
+    expected_path: Any = _UNSPECIFIED,
+    taxonomy_codes: Mapping[str, tuple[str | None, int | None]] | None = None,
+    cli_envelopes_schema: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    """Assert f2.0 strictly mount-only fsinspect JSON envelope invariants (D7, E11).
-
-    `fsinspect` MUST ALWAYS emit `store: null` (even on existing store directories)
-    and a `mount.resolution_method` belonging to `VALID_RESOLUTION_METHODS`.
-    """
-    diffs: list[str] = []
+    """Assert f2.0 strictly mount-only fsinspect JSON envelope invariants (A11, D7, E11)."""
+    tax = taxonomy_codes if taxonomy_codes is not None else _get_default_taxonomy_codes()
+    schema = (
+        cli_envelopes_schema
+        if cli_envelopes_schema is not None
+        else _get_default_cli_envelopes()
+    )
+    diffs = _validate_envelope_against_schema(
+        envelope,
+        command="fsinspect",
+        cli_envelopes_schema=schema,
+        taxonomy_codes=tax,
+    )
     if not isinstance(envelope, dict):
-        return [f"stdout JSON root must be an object, got {type(envelope).__name__}"]
-
-    for key in FSINSPECT_REQUIRED_KEYS:
-        if key not in envelope:
-            diffs.append(f"fsinspect missing required top-level key {key!r} (D7)")
+        return diffs
 
     expected_ok = expected_exit_code == 0
     if envelope.get("ok") is not expected_ok:
         diffs.append(f"ok={envelope.get('ok')!r}, expected {expected_ok!r}")
 
-    if expected_exit_code == 0:
-        if (
-            expected_path_exists is not None
-            and envelope.get("path_exists") is not expected_path_exists
-        ):
+    if expected_path is not _UNSPECIFIED and expected_path is not None:
+        actual_path = envelope.get("path")
+        if not isinstance(actual_path, str) or not _paths_match(actual_path, expected_path):
+            diffs.append(f"path={actual_path!r}, expected {str(expected_path)!r}")
+
+    if expected_path_exists is not _UNSPECIFIED:
+        if not _strict_json_equal(envelope.get("path_exists"), expected_path_exists):
             diffs.append(
                 f"path_exists={envelope.get('path_exists')!r}, expected {expected_path_exists!r}"
             )
-        if not isinstance(envelope.get("resolved_ancestor"), str):
-            diffs.append("resolved_ancestor must be a string on exit 0")
-        mount = envelope.get("mount")
-        if not isinstance(mount, dict):
-            diffs.append("mount must be an object on exit 0")
-        else:
-            for mk in MOUNT_REQUIRED_KEYS:
-                if mk not in mount:
-                    diffs.append(f"mount missing required key {mk!r}")
-            if not isinstance(mount.get("local_locks"), bool):
-                diffs.append("mount.local_locks must be a boolean")
-            if not isinstance(mount.get("persistent"), bool):
-                diffs.append("mount.persistent must be a boolean")
-            if mount.get("resolution_method") not in VALID_RESOLUTION_METHODS:
-                diffs.append(
-                    f"mount.resolution_method invalid: {mount.get('resolution_method')!r}; "
-                    f"expected one of {sorted(VALID_RESOLUTION_METHODS)} (E11)"
-                )
-        reloc = envelope.get("relocation")
-        if not isinstance(reloc, dict):
-            diffs.append("relocation must be an object on exit 0")
-        else:
-            for rk in RELOCATION_REQUIRED_KEYS:
-                if rk not in reloc:
-                    diffs.append(f"relocation missing required key {rk!r}")
-            rhash = reloc.get("reloc_hash")
-            if not isinstance(rhash, str) or not RELOC_HASH_RE.match(rhash):
-                diffs.append(f"relocation.reloc_hash invalid: {rhash!r}")
-            if reloc.get("sharing_scope") not in VALID_SHARING_SCOPES:
-                diffs.append(
-                    f"relocation.sharing_scope invalid: {reloc.get('sharing_scope')!r}"
-                )
-        if envelope.get("store") is not None:
-            diffs.append(
-                f"store must ALWAYS be null on strictly mount-only fsinspect (E11), got {envelope.get('store')!r}"
-            )
-        if envelope.get("error") is not None:
-            diffs.append(f"error must be null on exit 0, got {envelope.get('error')!r}")
-    else:
-        for null_key in ("mount", "relocation", "store"):
-            if envelope.get(null_key) is not None:
-                diffs.append(f"{null_key} must be null on fsinspect error")
+
+    if expected_exit_code != 0 and expected_error_code is not _UNSPECIFIED and expected_error_code is not None:
         err_obj = envelope.get("error")
-        if not isinstance(err_obj, dict):
-            diffs.append("error must be an object on fsinspect exit 1")
-        elif expected_error_code and err_obj.get("code") != expected_error_code:
+        if isinstance(err_obj, dict) and err_obj.get("code") != expected_error_code:
             diffs.append(
                 f"error.code={err_obj.get('code')!r}, expected {expected_error_code!r}"
+            )
+
+    return diffs
+
+
+def _assert_normalized_envelope_shape(
+    raw_envelope: Mapping[str, Any],
+    normalized_envelope: Any,
+    *,
+    command: str,
+    expected_norm_path: str | None = None,
+    norm_spec: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Verify normalized envelope actually applied placeholders and preserved never-normalize fields (A11)."""
+    diffs: list[str] = []
+    if not isinstance(normalized_envelope, Mapping):
+        return [f"normalized envelope must be a mapping, got {type(normalized_envelope).__name__}"]
+
+    if set(normalized_envelope.keys()) != set(raw_envelope.keys()):
+        diffs.append(
+            f"normalized envelope keys {sorted(normalized_envelope.keys())} != raw keys {sorted(raw_envelope.keys())}"
+        )
+
+    if expected_norm_path is not None:
+        if normalized_envelope.get("path") != expected_norm_path:
+            diffs.append(
+                f"normalized.path={normalized_envelope.get('path')!r}, expected {expected_norm_path!r}"
+            )
+        if (
+            command != "fsinspect"
+            and raw_envelope.get("relocated") is False
+            and raw_envelope.get("effective_path") is not None
+            and normalized_envelope.get("effective_path") != expected_norm_path
+        ):
+            diffs.append(
+                f"normalized.effective_path={normalized_envelope.get('effective_path')!r}, "
+                f"expected {expected_norm_path!r}"
+            )
+
+    uuid_placeholder_re = re.compile(r"^<UUID(?:_\d+)?>$")
+    raw_desc = raw_envelope.get("descriptor")
+    norm_desc = normalized_envelope.get("descriptor")
+    if isinstance(raw_desc, Mapping):
+        if not isinstance(norm_desc, Mapping):
+            diffs.append("normalized.descriptor: expected object matching raw descriptor")
+        else:
+            if not isinstance(norm_desc.get("store_id"), str) or not uuid_placeholder_re.match(
+                norm_desc["store_id"]
+            ):
+                diffs.append(
+                    f"normalized.descriptor.store_id={norm_desc.get('store_id')!r}, expected <UUID_n> placeholder"
+                )
+            if norm_desc.get("created_at") != "<TIMESTAMP>":
+                diffs.append(
+                    f"normalized.descriptor.created_at={norm_desc.get('created_at')!r}, expected '<TIMESTAMP>'"
+                )
+    elif raw_desc is None and norm_desc is not None:
+        diffs.append(f"normalized.descriptor={norm_desc!r}, expected null")
+
+    raw_err = raw_envelope.get("error")
+    norm_err = normalized_envelope.get("error")
+    if isinstance(raw_err, Mapping):
+        if not isinstance(norm_err, Mapping) or norm_err.get("message") != "<ERROR_MESSAGE>":
+            diffs.append(
+                f"normalized.error.message={norm_err.get('message') if isinstance(norm_err, Mapping) else norm_err!r}, "
+                "expected '<ERROR_MESSAGE>'"
+            )
+    elif raw_err is None and norm_err is not None:
+        diffs.append(f"normalized.error={norm_err!r}, expected null")
+
+    raw_mount = raw_envelope.get("mount")
+    norm_mount = normalized_envelope.get("mount")
+    if isinstance(raw_mount, Mapping):
+        if not isinstance(norm_mount, Mapping) or norm_mount.get("resolution_method") != "<RESOLUTION_METHOD>":
+            diffs.append(
+                f"normalized.mount.resolution_method="
+                f"{norm_mount.get('resolution_method') if isinstance(norm_mount, Mapping) else norm_mount!r}, "
+                "expected '<RESOLUTION_METHOD>'"
+            )
+
+    never_fields = (
+        norm_spec.get("never_normalize_fields")
+        if isinstance(norm_spec, Mapping) and isinstance(norm_spec.get("never_normalize_fields"), list)
+        else list(DEFAULT_NEVER_NORMALIZE_FIELDS)
+    )
+    for dotted in never_fields:
+        parts = str(dotted).split(".")
+        raw_cur: Any = raw_envelope
+        norm_cur: Any = normalized_envelope
+        present = True
+        for part in parts:
+            if isinstance(raw_cur, Mapping) and part in raw_cur and isinstance(norm_cur, Mapping) and part in norm_cur:
+                raw_cur = raw_cur[part]
+                norm_cur = norm_cur[part]
+            else:
+                present = False
+                break
+        if present and not _strict_json_equal(norm_cur, raw_cur):
+            diffs.append(
+                f"normalized.{dotted}={norm_cur!r} altered never_normalize raw value {raw_cur!r}"
             )
 
     return diffs
@@ -3460,17 +5054,34 @@ def _run_store_invocation(
     root_dir: Path,
     store_dir: Path,
     expected_exit_code: int,
-    expected_state: str | None,
-    expected_error_code: str | None,
-    expected_depth: str | None,
-    expected_checks: Mapping[str, Any] | None,
-    expected_error_details: Mapping[str, Any] | None = None,
+    expected_state: Any = _UNSPECIFIED,
+    expected_error_code: Any = _UNSPECIFIED,
+    expected_depth: Any = _UNSPECIFIED,
+    expected_checks: Any = _UNSPECIFIED,
+    expected_error_details: Any = _UNSPECIFIED,
+    expected_descriptor: Any = _UNSPECIFIED,
     expected_descriptor_is_null: bool | None = None,
+    expected_path: Any = _UNSPECIFIED,
+    expected_effective_path: Any = _UNSPECIFIED,
+    expected_relocated: Any = _UNSPECIFIED,
+    expected_sharing_scope: Any = _UNSPECIFIED,
+    expected_command_fields: Mapping[str, Any] | None = None,
+    read_only_guard_dir: Path | None = None,
+    allow_wal_ro_sidecars: bool = False,
     taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    cli_envelopes_schema: Mapping[str, Any],
     norm_spec: Mapping[str, Any] | None,
     timeout_seconds: float,
 ) -> CaseResult:
+    command = str(subcommand_args[0])
     full_cmd = [*cli_cmd, *subcommand_args]
+    before_tree: dict[str, tuple[str, int, str, int]] | None = None
+    if read_only_guard_dir is not None and read_only_guard_dir.exists():
+        try:
+            before_tree = _snapshot_tree(read_only_guard_dir)
+        except PermissionError:
+            before_tree = None
+
     try:
         rc, stdout, stderr = _invoke_cli(
             cli_cmd, subcommand_args, timeout_seconds=timeout_seconds
@@ -3487,6 +5098,19 @@ def _run_store_invocation(
         )
 
     diffs: list[str] = []
+    if before_tree is not None and read_only_guard_dir is not None:
+        try:
+            after_tree = _snapshot_tree(read_only_guard_dir)
+            diffs.extend(
+                _diff_tree_snapshots(
+                    before_tree,
+                    after_tree,
+                    allow_wal_ro_sidecars=allow_wal_ro_sidecars,
+                )
+            )
+        except PermissionError as exc:
+            diffs.append(f"read-only mutation: tree became unreadable after {command}: {exc}")
+
     if rc != expected_exit_code:
         diffs.append(f"exit_code={rc}, expected {expected_exit_code}")
 
@@ -3506,17 +5130,26 @@ def _run_store_invocation(
             stderr=stderr.strip(),
         )
 
+    effective_expected_path = store_dir if expected_path is _UNSPECIFIED else expected_path
     diffs.extend(
         _assert_store_envelope(
             parsed,
+            command=command,
             expected_exit_code=expected_exit_code,
             expected_state=expected_state,
             expected_error_code=expected_error_code,
             expected_depth=expected_depth,
             expected_checks=expected_checks,
             expected_error_details=expected_error_details,
+            expected_descriptor=expected_descriptor,
             expected_descriptor_is_null=expected_descriptor_is_null,
+            expected_path=effective_expected_path,
+            expected_effective_path=expected_effective_path,
+            expected_relocated=expected_relocated,
+            expected_sharing_scope=expected_sharing_scope,
+            expected_command_fields=expected_command_fields,
             taxonomy_codes=taxonomy_codes,
+            cli_envelopes_schema=cli_envelopes_schema,
         )
     )
 
@@ -3530,6 +5163,17 @@ def _run_store_invocation(
         )
     except NormalizationError as exc:
         diffs.append(f"normalization validation failed: {exc}")
+    else:
+        if isinstance(parsed, Mapping):
+            diffs.extend(
+                _assert_normalized_envelope_shape(
+                    parsed,
+                    normalized_out,
+                    command=command,
+                    expected_norm_path="<STORE_DIR>",
+                    norm_spec=norm_spec,
+                )
+            )
 
     return CaseResult(
         suite=suite,
@@ -3547,13 +5191,25 @@ def _run_store_invocation(
 def _run_strict_json_suite(
     cli_cmd: Sequence[str],
     conformance_dir: Path,
+    cases_path: Path,
     taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    cli_envelopes_schema: Mapping[str, Any],
     norm_spec: Mapping[str, Any] | None,
     timeout_seconds: float,
 ) -> list[CaseResult]:
-    cases_path = conformance_dir / "fixtures" / "strict-json" / "cases.json"
     data = load_json_strict(cases_path)
     cases = _extract_case_list(data, "cases", "vectors", "fixtures")
+    if not cases:
+        return [
+            CaseResult(
+                suite="strict-json",
+                case_id="strict-json-empty-selection",
+                command=[],
+                passed=False,
+                diffs=[f"empty strict-json case selection in {cases_path} (0 cases)"],
+            )
+        ]
+
     base_dir = cases_path.parent
     results: list[CaseResult] = []
 
@@ -3581,6 +5237,15 @@ def _run_strict_json_suite(
         if expected_err is None and "error_code" in case:
             expected_err = case.get("error_code")
 
+        expected_desc: Any = None
+        if expected_exit == 0:
+            try:
+                parsed_desc = parse_json_strict_text(raw_bytes.decode("utf-8"))
+                if isinstance(parsed_desc, dict):
+                    expected_desc = parsed_desc
+            except (UnicodeDecodeError, StrictJsonError):
+                expected_desc = _UNSPECIFIED
+
         with tempfile.TemporaryDirectory(prefix="fsqlite-conf-sj-") as tmp:
             root = Path(tmp)
             store_dir = root / "store"
@@ -3593,6 +5258,10 @@ def _run_strict_json_suite(
                 desc_dest.write_bytes(raw_bytes)
                 os.chmod(desc_dest, 0o600)
 
+                is_wal_store = (
+                    isinstance(expected_desc, Mapping)
+                    and expected_desc.get("engine") == "wal"
+                )
                 exp_details = case.get("expected_error_details")
                 for subcmd in ("info", "validate"):
                     results.append(
@@ -3607,11 +5276,16 @@ def _run_strict_json_suite(
                             expected_state=expected_state,
                             expected_error_code=expected_err,
                             expected_depth="structural",
-                            expected_checks=None,
+                            expected_checks=_UNSPECIFIED,
                             expected_error_details=(
-                                exp_details if isinstance(exp_details, Mapping) else None
+                                exp_details if isinstance(exp_details, Mapping) else _UNSPECIFIED
                             ),
+                            expected_descriptor=expected_desc,
+                            expected_relocated=(False if expected_exit == 0 else _UNSPECIFIED),
+                            read_only_guard_dir=store_dir,
+                            allow_wal_ro_sidecars=is_wal_store,
                             taxonomy_codes=taxonomy_codes,
+                            cli_envelopes_schema=cli_envelopes_schema,
                             norm_spec=norm_spec,
                             timeout_seconds=timeout_seconds,
                         )
@@ -3625,16 +5299,29 @@ def _run_strict_json_suite(
 def _run_recognition_suite(
     cli_cmd: Sequence[str],
     conformance_dir: Path,
+    cases_path: Path,
+    strict_json_dir: Path,
     taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    cli_envelopes_schema: Mapping[str, Any],
     norm_spec: Mapping[str, Any] | None,
     *,
     permission_bits_ok: bool,
     skip_permission_bits: bool,
     timeout_seconds: float,
 ) -> list[CaseResult]:
-    cases_path = conformance_dir / "fixtures" / "recognition" / "cases.json"
     data = load_json_strict(cases_path)
     cases = _extract_case_list(data, "cases", "recipes", "vectors")
+    if not cases:
+        return [
+            CaseResult(
+                suite="recognition",
+                case_id="recognition-empty-selection",
+                command=[],
+                passed=False,
+                diffs=[f"empty recognition case selection in {cases_path} (0 cases)"],
+            )
+        ]
+
     results: list[CaseResult] = []
 
     for idx, case in enumerate(cases):
@@ -3673,9 +5360,8 @@ def _run_recognition_suite(
             )
             continue
 
-        # Build list of invocations from recognition/cases.json expected.{structural,deep,deep_blobs}.
         invocations: list[dict[str, Any]] = []
-        for mode_label, exp_obj in _extract_recognition_expectations(case):
+        for inv_idx, (mode_label, exp_obj) in enumerate(_extract_recognition_expectations(case)):
             exp_state = exp_obj.get("expected_state") or exp_obj.get("state")
             exp_exit = exp_obj.get("expected_exit_code")
             if exp_exit is None:
@@ -3683,12 +5369,17 @@ def _run_recognition_suite(
             exp_err = (
                 exp_obj.get("expected_error_code")
                 if "expected_error_code" in exp_obj
-                else exp_obj.get("error_code")
+                else exp_obj.get("error_code", _UNSPECIFIED)
             )
-            exp_depth = exp_obj.get("expected_depth") or exp_obj.get("depth")
-            exp_checks = exp_obj.get("expected_checks") or exp_obj.get("checks")
-            exp_details = exp_obj.get("expected_error_details") or exp_obj.get(
-                "error_details"
+            if "expected_depth" in exp_obj:
+                exp_depth: Any = exp_obj["expected_depth"]
+            elif "depth" in exp_obj:
+                exp_depth = exp_obj["depth"]
+            else:
+                exp_depth = _UNSPECIFIED
+            exp_checks = exp_obj.get("expected_checks", exp_obj.get("checks", _UNSPECIFIED))
+            exp_details = exp_obj.get(
+                "expected_error_details", exp_obj.get("error_details", _UNSPECIFIED)
             )
             exp_desc_null = exp_obj.get("descriptor_is_null")
 
@@ -3739,11 +5430,14 @@ def _run_recognition_suite(
                     }
                 )
             else:
+                flags_list = [str(f) for f in (exp_obj.get("flags") or [])]
+                suffix = "-".join(f.lstrip("-") for f in flags_list)
+                lbl = f"{cid}:{mode_label}-{suffix}" if suffix else f"{cid}:{mode_label}"
                 invocations.append(
                     {
-                        "label": f"{cid}:{mode_label}",
+                        "label": lbl if inv_idx == 0 or suffix else f"{lbl}#{inv_idx}",
                         "command": str(exp_obj.get("command") or "info"),
-                        "flags": list(exp_obj.get("flags") or []),
+                        "flags": flags_list,
                         "expected_state": exp_state,
                         "expected_exit_code": exp_exit,
                         "expected_error_code": exp_err,
@@ -3754,10 +5448,41 @@ def _run_recognition_suite(
                     }
                 )
 
+        if not invocations:
+            results.append(
+                CaseResult(
+                    suite="recognition",
+                    case_id=cid,
+                    command=[],
+                    passed=False,
+                    diffs=[f"recognition case {cid!r} produced 0 invocations"],
+                )
+            )
+            continue
+
         with tempfile.TemporaryDirectory(prefix="fsqlite-conf-rec-") as tmp:
             root = Path(tmp)
             try:
-                target_path = _materialize_declarative_recipe(case, root, conformance_dir)
+                target_path = _materialize_declarative_recipe(
+                    case, root, conformance_dir, strict_json_dir=strict_json_dir
+                )
+                # Read materialized valid descriptor (if readable and valid JSON) to assert exact descriptor identity!
+                expected_mat_desc: Any = _UNSPECIFIED
+                if not needs_perm and target_path.is_dir():
+                    desc_file = target_path / "fsqlite.json"
+                    if desc_file.is_file() and not desc_file.is_symlink():
+                        try:
+                            d_obj = load_json_strict(desc_file)
+                            if (
+                                isinstance(d_obj, dict)
+                                and d_obj.get("format") == FORMAT_VERSION
+                                and set(d_obj.keys()) == set(DESCRIPTOR_REQUIRED_KEYS)
+                                and d_obj.get("app_id") == APP_ID
+                            ):
+                                expected_mat_desc = d_obj
+                        except (OSError, ConformanceError):
+                            pass
+
                 for inv in invocations:
                     subcmd = str(inv["command"])
                     flags = [str(f) for f in (inv.get("flags") or [])]
@@ -3766,11 +5491,20 @@ def _run_recognition_suite(
                     if exp_exit is None and isinstance(exp_state, str):
                         exp_exit = RECOGNITION_STATE_EXIT_CODES.get(exp_state, 1)
                     assert _is_exact_int(exp_exit)
-                    exp_err = inv.get("expected_error_code")
-                    exp_depth = inv.get("expected_depth")
-                    exp_checks = inv.get("expected_checks")
-                    exp_details = inv.get("expected_error_details")
+                    exp_err = inv.get("expected_error_code", _UNSPECIFIED)
+                    exp_depth = inv.get("expected_depth", _UNSPECIFIED)
+                    exp_checks = inv.get("expected_checks", _UNSPECIFIED)
+                    exp_details = inv.get("expected_error_details", _UNSPECIFIED)
                     exp_desc_null = inv.get("expected_descriptor_is_null")
+                    exp_desc_arg: Any = (
+                        expected_mat_desc
+                        if exp_exit in (0, 3) and expected_mat_desc is not _UNSPECIFIED
+                        else (None if exp_exit in (2, 4) else _UNSPECIFIED)
+                    )
+                    is_wal_target = (
+                        isinstance(expected_mat_desc, Mapping)
+                        and expected_mat_desc.get("engine") == "wal"
+                    )
                     results.append(
                         _run_store_invocation(
                             suite="recognition",
@@ -3784,15 +5518,20 @@ def _run_recognition_suite(
                             expected_error_code=exp_err,
                             expected_depth=exp_depth,
                             expected_checks=(
-                                exp_checks if isinstance(exp_checks, Mapping) else None
+                                exp_checks if isinstance(exp_checks, Mapping) else _UNSPECIFIED
                             ),
                             expected_error_details=(
-                                exp_details if isinstance(exp_details, Mapping) else None
+                                exp_details if isinstance(exp_details, Mapping) else _UNSPECIFIED
                             ),
+                            expected_descriptor=exp_desc_arg,
                             expected_descriptor_is_null=(
                                 exp_desc_null if isinstance(exp_desc_null, bool) else None
                             ),
+                            expected_relocated=(False if exp_exit in (0, 3) else _UNSPECIFIED),
+                            read_only_guard_dir=(None if needs_perm else root),
+                            allow_wal_ro_sidecars=is_wal_target,
                             taxonomy_codes=taxonomy_codes,
+                            cli_envelopes_schema=cli_envelopes_schema,
                             norm_spec=norm_spec,
                             timeout_seconds=timeout_seconds,
                         )
@@ -3803,100 +5542,133 @@ def _run_recognition_suite(
     return results
 
 
+def _run_fsinspect_invocation(
+    *,
+    suite: str,
+    case_id: str,
+    cli_cmd: Sequence[str],
+    target: Path,
+    root: Path,
+    expected_exit: int,
+    expected_path_exists: Any,
+    expected_error_code: Any = _UNSPECIFIED,
+    check_zero_writes_in: Path | None = None,
+    taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    cli_envelopes_schema: Mapping[str, Any],
+    norm_spec: Mapping[str, Any] | None,
+    timeout_seconds: float,
+) -> CaseResult:
+    before_tree: dict[str, tuple[str, int, str, int]] | None = None
+    if check_zero_writes_in is not None and check_zero_writes_in.exists():
+        try:
+            before_tree = _snapshot_tree(check_zero_writes_in)
+        except PermissionError:
+            before_tree = None
+
+    args = ["fsinspect", str(target), "--json"]
+    full_cmd = [*cli_cmd, *args]
+    try:
+        rc, stdout, stderr = _invoke_cli(
+            cli_cmd, args, timeout_seconds=timeout_seconds
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return CaseResult(
+            suite=suite,
+            case_id=case_id,
+            command=full_cmd,
+            passed=False,
+            expected_exit_code=expected_exit,
+            diffs=[f"CLI invocation failed: {exc}"],
+        )
+
+    diffs: list[str] = []
+    if before_tree is not None and check_zero_writes_in is not None:
+        try:
+            after_tree = _snapshot_tree(check_zero_writes_in)
+            diffs.extend(_diff_tree_snapshots(before_tree, after_tree))
+        except PermissionError as exc:
+            diffs.append(f"read-only mutation: tree became unreadable after fsinspect: {exc}")
+
+    if rc != expected_exit:
+        diffs.append(f"exit_code={rc}, expected {expected_exit}")
+
+    norm_out: Any = None
+    try:
+        parsed = parse_json_strict_text(stdout, source=f"{case_id} stdout")
+    except StrictJsonError as exc:
+        diffs.append(f"invalid stdout JSON: {exc}")
+        return CaseResult(
+            suite=suite,
+            case_id=case_id,
+            command=full_cmd,
+            passed=False,
+            expected_exit_code=expected_exit,
+            actual_exit_code=rc,
+            diffs=diffs,
+            stderr=stderr.strip(),
+        )
+
+    diffs.extend(
+        _assert_fsinspect_envelope(
+            parsed,
+            expected_exit_code=expected_exit,
+            expected_path_exists=expected_path_exists,
+            expected_error_code=expected_error_code,
+            expected_path=target,
+            taxonomy_codes=taxonomy_codes,
+            cli_envelopes_schema=cli_envelopes_schema,
+        )
+    )
+    try:
+        norm_out = normalize_value(
+            parsed,
+            root_dir=root,
+            store_dir=target,
+            normalization_spec=norm_spec,
+            normalize_reloc_hash=True,
+            strict_validation=True,
+        )
+    except NormalizationError as exc:
+        diffs.append(f"normalization validation failed: {exc}")
+    else:
+        if isinstance(parsed, Mapping):
+            diffs.extend(
+                _assert_normalized_envelope_shape(
+                    parsed,
+                    norm_out,
+                    command="fsinspect",
+                    expected_norm_path="<STORE_DIR>",
+                    norm_spec=norm_spec,
+                )
+            )
+
+    return CaseResult(
+        suite=suite,
+        case_id=case_id,
+        command=full_cmd,
+        passed=len(diffs) == 0,
+        expected_exit_code=expected_exit,
+        actual_exit_code=rc,
+        diffs=diffs,
+        normalized_output=norm_out,
+        stderr=stderr.strip(),
+    )
+
+
 def _run_fsinspect_suite(
     cli_cmd: Sequence[str],
+    taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    cli_envelopes_schema: Mapping[str, Any],
     norm_spec: Mapping[str, Any] | None,
     *,
     permission_bits_ok: bool,
     skip_permission_bits: bool,
     timeout_seconds: float,
+    suite_name: str = "fsinspect",
+    include_eacces: bool = True,
 ) -> list[CaseResult]:
-    """Run D7 mount-only fsinspect vectors (empty dir, missing child, EACCES)."""
+    """Run D7/E11 strictly mount-only fsinspect vectors with recursive zero-write tree guards."""
     results: list[CaseResult] = []
-
-    def _run_one(
-        case_id: str,
-        target: Path,
-        root: Path,
-        *,
-        expected_exit: int,
-        expected_path_exists: bool | None,
-        expected_error_code: str | None = None,
-        check_zero_writes_in: Path | None = None,
-    ) -> CaseResult:
-        before_entries: list[str] | None = None
-        if check_zero_writes_in is not None:
-            before_entries = sorted(p.name for p in check_zero_writes_in.iterdir())
-        args = ["fsinspect", str(target), "--json"]
-        full_cmd = [*cli_cmd, *args]
-        try:
-            rc, stdout, stderr = _invoke_cli(
-                cli_cmd, args, timeout_seconds=timeout_seconds
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return CaseResult(
-                suite="fsinspect",
-                case_id=case_id,
-                command=full_cmd,
-                passed=False,
-                expected_exit_code=expected_exit,
-                diffs=[f"CLI invocation failed: {exc}"],
-            )
-        diffs: list[str] = []
-        if rc != expected_exit:
-            diffs.append(f"exit_code={rc}, expected {expected_exit}")
-        if check_zero_writes_in is not None and before_entries is not None:
-            after_entries = sorted(p.name for p in check_zero_writes_in.iterdir())
-            if after_entries != before_entries:
-                diffs.append(
-                    f"fsinspect mutated directory: before={before_entries}, after={after_entries}"
-                )
-        norm_out: Any = None
-        try:
-            parsed = parse_json_strict_text(stdout, source=f"{case_id} stdout")
-        except StrictJsonError as exc:
-            diffs.append(f"invalid stdout JSON: {exc}")
-            return CaseResult(
-                suite="fsinspect",
-                case_id=case_id,
-                command=full_cmd,
-                passed=False,
-                expected_exit_code=expected_exit,
-                actual_exit_code=rc,
-                diffs=diffs,
-                stderr=stderr.strip(),
-            )
-        diffs.extend(
-            _assert_fsinspect_envelope(
-                parsed,
-                expected_exit_code=expected_exit,
-                expected_path_exists=expected_path_exists,
-                expected_error_code=expected_error_code,
-            )
-        )
-        try:
-            norm_out = normalize_value(
-                parsed,
-                root_dir=root,
-                store_dir=target,
-                normalization_spec=norm_spec,
-                normalize_reloc_hash=True,
-                strict_validation=True,
-            )
-        except NormalizationError as exc:
-            diffs.append(f"normalization validation failed: {exc}")
-
-        return CaseResult(
-            suite="fsinspect",
-            case_id=case_id,
-            command=full_cmd,
-            passed=len(diffs) == 0,
-            expected_exit_code=expected_exit,
-            actual_exit_code=rc,
-            diffs=diffs,
-            normalized_output=norm_out,
-            stderr=stderr.strip(),
-        )
 
     # 1. Empty directory -> exit 0, path_exists=True, store=null, zero writes.
     with tempfile.TemporaryDirectory(prefix="fsqlite-conf-fsi-empty-") as tmp:
@@ -3904,13 +5676,19 @@ def _run_fsinspect_suite(
         empty = root / "empty"
         empty.mkdir(mode=0o700)
         results.append(
-            _run_one(
-                "fsinspect-empty-dir",
-                empty,
-                root,
+            _run_fsinspect_invocation(
+                suite=suite_name,
+                case_id="fsinspect-empty-dir",
+                cli_cmd=cli_cmd,
+                target=empty,
+                root=root,
                 expected_exit=0,
                 expected_path_exists=True,
-                check_zero_writes_in=empty,
+                check_zero_writes_in=root,
+                taxonomy_codes=taxonomy_codes,
+                cli_envelopes_schema=cli_envelopes_schema,
+                norm_spec=norm_spec,
+                timeout_seconds=timeout_seconds,
             )
         )
 
@@ -3919,13 +5697,19 @@ def _run_fsinspect_suite(
         root = Path(tmp)
         missing = root / "does-not-exist" / "nested-store"
         results.append(
-            _run_one(
-                "fsinspect-missing-child",
-                missing,
-                root,
+            _run_fsinspect_invocation(
+                suite=suite_name,
+                case_id="fsinspect-missing-child",
+                cli_cmd=cli_cmd,
+                target=missing,
+                root=root,
                 expected_exit=0,
                 expected_path_exists=False,
                 check_zero_writes_in=root,
+                taxonomy_codes=taxonomy_codes,
+                cli_envelopes_schema=cli_envelopes_schema,
+                norm_spec=norm_spec,
+                timeout_seconds=timeout_seconds,
             )
         )
 
@@ -3935,21 +5719,30 @@ def _run_fsinspect_suite(
         existing = root / "existing-store"
         materialize_wal_store(existing)
         results.append(
-            _run_one(
-                "fsinspect-existing-store",
-                existing,
-                root,
+            _run_fsinspect_invocation(
+                suite=suite_name,
+                case_id="fsinspect-existing-store",
+                cli_cmd=cli_cmd,
+                target=existing,
+                root=root,
                 expected_exit=0,
                 expected_path_exists=True,
-                check_zero_writes_in=existing,
+                check_zero_writes_in=root,
+                taxonomy_codes=taxonomy_codes,
+                cli_envelopes_schema=cli_envelopes_schema,
+                norm_spec=norm_spec,
+                timeout_seconds=timeout_seconds,
             )
         )
+
+    if not include_eacces:
+        return results
 
     # 4. Unreadable mode-000 ancestor -> exit 1, IO_ERROR.
     if skip_permission_bits:
         results.append(
             CaseResult(
-                suite="fsinspect",
+                suite=suite_name,
                 case_id="fsinspect-eacces-ancestor",
                 command=[],
                 passed=True,
@@ -3960,7 +5753,7 @@ def _run_fsinspect_suite(
     elif not permission_bits_ok:
         results.append(
             CaseResult(
-                suite="fsinspect",
+                suite=suite_name,
                 case_id="fsinspect-eacces-ancestor",
                 command=[],
                 passed=False,
@@ -3978,13 +5771,19 @@ def _run_fsinspect_suite(
             os.chmod(locked, 0o000)
             try:
                 results.append(
-                    _run_one(
-                        "fsinspect-eacces-ancestor",
-                        locked / "child",
-                        root,
+                    _run_fsinspect_invocation(
+                        suite=suite_name,
+                        case_id="fsinspect-eacces-ancestor",
+                        cli_cmd=cli_cmd,
+                        target=locked / "child",
+                        root=root,
                         expected_exit=1,
                         expected_path_exists=None,
                         expected_error_code="IO_ERROR",
+                        taxonomy_codes=taxonomy_codes,
+                        cli_envelopes_schema=cli_envelopes_schema,
+                        norm_spec=norm_spec,
+                        timeout_seconds=timeout_seconds,
                     )
                 )
             finally:
@@ -3993,29 +5792,84 @@ def _run_fsinspect_suite(
     return results
 
 
+def _verify_sealed_export(
+    dest_path: Path,
+    *,
+    expected_rows: Sequence[tuple[int, str]],
+    permission_bits_ok: bool,
+) -> list[str]:
+    """Verify observable on-disk invariants for a sealed standalone SQLite export (A12)."""
+    diffs: list[str] = []
+    if not dest_path.exists() or dest_path.is_symlink() or not dest_path.is_file():
+        return [f"seal dest {dest_path} was not created as a regular non-symlink file"]
+    if permission_bits_ok and not sys.platform.startswith(("win", "cygwin")):
+        mode = stat.S_IMODE(dest_path.stat().st_mode)
+        if mode != 0o600:
+            diffs.append(f"seal dest mode={oct(mode)}, expected 0o600")
+    for sidecar in ("-wal", "-shm", "-journal"):
+        sc_path = Path(f"{dest_path}{sidecar}")
+        if sc_path.exists():
+            diffs.append(f"seal dest left unexpected SQLite sidecar {sc_path.name}")
+
+    # Copy dest to a fresh isolated directory with no sidecars and inspect via stdlib sqlite3.
+    with tempfile.TemporaryDirectory(prefix="fsqlite-verify-seal-") as verify_tmp:
+        isolated = Path(verify_tmp) / "sealed.sqlite"
+        shutil.copyfile(dest_path, isolated)
+        try:
+            conn = sqlite3.connect(f"file:{isolated}?mode=ro", uri=True)
+            try:
+                jm = conn.execute("PRAGMA journal_mode;").fetchone()
+                if not jm or str(jm[0]).lower() != "delete":
+                    diffs.append(
+                        f"seal dest PRAGMA journal_mode={jm[0] if jm else None!r}, expected 'delete'"
+                    )
+                qc = conn.execute("PRAGMA quick_check;").fetchall()
+                if qc != [("ok",)]:
+                    diffs.append(f"seal dest PRAGMA quick_check failed: {qc!r}")
+                rows = conn.execute(
+                    "SELECT id, label FROM sealed_records ORDER BY id;"
+                ).fetchall()
+                if rows != list(expected_rows):
+                    diffs.append(
+                        f"seal dest sealed_records rows={rows!r}, expected {list(expected_rows)!r}"
+                    )
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            diffs.append(f"seal dest could not be read as standalone SQLite DB: {exc}")
+    return diffs
+
+
 def _run_cli_contract_suite(
     cli_cmd: Sequence[str],
     taxonomy_codes: Mapping[str, tuple[str | None, int | None]],
+    cli_envelopes_schema: Mapping[str, Any],
     norm_spec: Mapping[str, Any] | None,
+    *,
+    permission_bits_ok: bool,
+    skip_permission_bits: bool,
     timeout_seconds: float,
 ) -> list[CaseResult]:
-    """Run D6 validate (deep, blobs) flag matrix & snapshot read-only / reclaimed checks."""
+    """Exercise ALL 8 published CLI subcommands with strict schema validation and observable effects (A11, A12)."""
     results: list[CaseResult] = []
+    seed_rows: list[tuple[int, str]] = [(1, "alpha"), (2, "beta")]
 
-    # 1. Healthy WAL store with blobs_mode="none": all 4 validate (deep, blobs) combos.
+    # 1. Healthy WAL store (blobs_mode="none"): info, validate (all 4 combos), stats, doctor.
     with tempfile.TemporaryDirectory(prefix="fsqlite-conf-cli-wal-none-") as tmp:
         root = Path(tmp)
         store_dir = root / "store"
-        materialize_wal_store(store_dir, blobs_mode="none")
-        matrix = [
-            (
-                "wal-none-validate-structural",
-                ["validate", str(store_dir), "--json"],
-                0,
-                "healthy",
-                None,
-                "structural",
-                {
+        wal_desc = materialize_wal_store(
+            store_dir, blobs_mode="none", seed_items=seed_rows
+        )
+        wal_read_cases: list[dict[str, Any]] = [
+            {
+                "id": "wal-none-info",
+                "args": ["info", str(store_dir), "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "depth": "structural",
+                "checks": {
                     "verified_checksums": False,
                     "verified_sqlite_integrity": False,
                     "verified_blobs": None,
@@ -4023,15 +5877,34 @@ def _run_cli_contract_suite(
                     "present_snapshots": None,
                     "reclaimed_snapshots": None,
                 },
-            ),
-            (
-                "wal-none-validate-deep",
-                ["validate", str(store_dir), "--deep", "--json"],
-                0,
-                "healthy",
-                None,
-                "deep",
-                {
+                "desc": wal_desc,
+                "cmd_fields": {"head_version": None},
+            },
+            {
+                "id": "wal-none-validate-structural",
+                "args": ["validate", str(store_dir), "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "depth": "structural",
+                "checks": {
+                    "verified_checksums": False,
+                    "verified_sqlite_integrity": False,
+                    "verified_blobs": None,
+                    "foreign_key_violations": None,
+                    "present_snapshots": None,
+                    "reclaimed_snapshots": None,
+                },
+                "desc": wal_desc,
+            },
+            {
+                "id": "wal-none-validate-deep",
+                "args": ["validate", str(store_dir), "--deep", "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "depth": "deep",
+                "checks": {
                     "verified_checksums": None,
                     "verified_sqlite_integrity": True,
                     "verified_blobs": None,
@@ -4039,183 +5912,715 @@ def _run_cli_contract_suite(
                     "present_snapshots": None,
                     "reclaimed_snapshots": None,
                 },
-            ),
-            (
-                "wal-none-validate-deep-blobs-rejected",
-                ["validate", str(store_dir), "--deep", "--blobs", "--json"],
-                1,
-                "error",
-                "INVALID_ARGUMENT",
-                None,
-                None,
-            ),
-            (
-                "wal-none-validate-blobs-without-deep-rejected",
-                ["validate", str(store_dir), "--blobs", "--json"],
-                1,
-                "error",
-                "INVALID_ARGUMENT",
-                None,
-                None,
-            ),
+                "desc": wal_desc,
+            },
+            {
+                "id": "wal-none-validate-deep-blobs-rejected",
+                "args": ["validate", str(store_dir), "--deep", "--blobs", "--json"],
+                "exit": 1,
+                "state": "error",
+                "err": "INVALID_ARGUMENT",
+                "depth": "deep",
+                "checks": {k: None for k in CHECKS_REQUIRED_KEYS},
+                "desc": _UNSPECIFIED,
+            },
+            {
+                "id": "wal-none-validate-blobs-without-deep-rejected",
+                "args": ["validate", str(store_dir), "--blobs", "--json"],
+                "exit": 1,
+                "state": "error",
+                "err": "INVALID_ARGUMENT",
+                "depth": None,
+                "checks": {k: None for k in CHECKS_REQUIRED_KEYS},
+                "desc": None,
+            },
+            {
+                "id": "wal-none-stats",
+                "args": ["stats", str(store_dir), "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "depth": ("structural", None),
+                "checks": _UNSPECIFIED,
+                "desc": wal_desc,
+                "cmd_fields": {
+                    "stats.wal_soft_limit_bytes": 67108864,
+                    "stats.snapshot_count": None,
+                    "stats.receipt_count": None,
+                    "stats.blobs_cas_count": 0,
+                    "stats.blobs_cas_bytes": 0,
+                },
+            },
+            {
+                "id": "wal-none-doctor",
+                "args": ["doctor", str(store_dir), "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "depth": "structural",
+                "checks": _UNSPECIFIED,
+                "desc": wal_desc,
+            },
         ]
-        for cid, args, ec, st, err_code, depth, checks in matrix:
+        for spec in wal_read_cases:
             results.append(
                 _run_store_invocation(
                     suite="cli",
-                    case_id=cid,
+                    case_id=spec["id"],
                     cli_cmd=cli_cmd,
-                    subcommand_args=args,
+                    subcommand_args=spec["args"],
                     root_dir=root,
                     store_dir=store_dir,
-                    expected_exit_code=ec,
-                    expected_state=st,
-                    expected_error_code=err_code,
-                    expected_depth=depth,
-                    expected_checks=checks,
+                    expected_exit_code=spec["exit"],
+                    expected_state=spec["state"],
+                    expected_error_code=spec["err"],
+                    expected_depth=spec["depth"],
+                    expected_checks=spec["checks"],
+                    expected_descriptor=spec["desc"],
+                    expected_relocated=(False if spec["exit"] == 0 else _UNSPECIFIED),
+                    expected_command_fields=spec.get("cmd_fields"),
+                    read_only_guard_dir=store_dir,
+                    allow_wal_ro_sidecars=True,
                     taxonomy_codes=taxonomy_codes,
+                    cli_envelopes_schema=cli_envelopes_schema,
                     norm_spec=norm_spec,
                     timeout_seconds=timeout_seconds,
                 )
             )
 
-    # 2. Healthy WAL store with blobs_mode="cas": all 4 validate (deep, blobs) combos.
+        # 1b. compact (default vacuum=False and --vacuum) on WAL store + observable DB verification.
+        compact_default_res = _run_store_invocation(
+            suite="cli",
+            case_id="wal-compact-default",
+            cli_cmd=cli_cmd,
+            subcommand_args=["compact", str(store_dir), "--json"],
+            root_dir=root,
+            store_dir=store_dir,
+            expected_exit_code=0,
+            expected_state="healthy",
+            expected_error_code=None,
+            expected_depth=None,
+            expected_checks=_UNSPECIFIED,
+            expected_descriptor=wal_desc,
+            expected_relocated=False,
+            expected_command_fields={
+                "compact.vacuum": False,
+                "compact.optimize_ran": True,
+                "compact.epoch_rotated": False,
+                "compact.vacuum_state": 0,
+            },
+            taxonomy_codes=taxonomy_codes,
+            cli_envelopes_schema=cli_envelopes_schema,
+            norm_spec=norm_spec,
+            timeout_seconds=timeout_seconds,
+        )
+        results.append(compact_default_res)
+
+        # Capture fsqlite_revision.epoch BEFORE compact --vacuum to assert rotation.
+        conn_pre = sqlite3.connect(str(store_dir / "data.sqlite"))
+        try:
+            pre_epoch = conn_pre.execute(
+                "SELECT epoch FROM fsqlite_revision WHERE id = 1;"
+            ).fetchone()[0]
+        finally:
+            conn_pre.close()
+
+        compact_vac_res = _run_store_invocation(
+            suite="cli",
+            case_id="wal-compact-vacuum",
+            cli_cmd=cli_cmd,
+            subcommand_args=["compact", str(store_dir), "--vacuum", "--json"],
+            root_dir=root,
+            store_dir=store_dir,
+            expected_exit_code=0,
+            expected_state="healthy",
+            expected_error_code=None,
+            expected_depth=None,
+            expected_checks=_UNSPECIFIED,
+            expected_descriptor=wal_desc,
+            expected_relocated=False,
+            expected_command_fields={
+                "compact.vacuum": True,
+                "compact.optimize_ran": True,
+                "compact.checkpoint_complete": True,
+                "compact.epoch_rotated": True,
+                "compact.vacuum_state": 0,
+            },
+            taxonomy_codes=taxonomy_codes,
+            cli_envelopes_schema=cli_envelopes_schema,
+            norm_spec=norm_spec,
+            timeout_seconds=timeout_seconds,
+        )
+        vac_obs_diffs: list[str] = []
+        try:
+            conn_post = sqlite3.connect(str(store_dir / "data.sqlite"))
+            try:
+                post_row = conn_post.execute(
+                    "SELECT epoch, vacuum_state FROM fsqlite_revision WHERE id = 1;"
+                ).fetchone()
+                if not post_row or post_row[0] == pre_epoch or not UUID4_RE.match(str(post_row[0])):
+                    vac_obs_diffs.append(
+                        f"compact --vacuum failed to rotate fsqlite_revision.epoch (before={pre_epoch!r}, after={post_row[0] if post_row else None!r})"
+                    )
+                if not post_row or post_row[1] != 0:
+                    vac_obs_diffs.append(
+                        f"compact --vacuum left vacuum_state={post_row[1] if post_row else None!r}, expected 0"
+                    )
+                qc = conn_post.execute("PRAGMA quick_check;").fetchall()
+                if qc != [("ok",)]:
+                    vac_obs_diffs.append(f"compact --vacuum broke PRAGMA quick_check: {qc!r}")
+                rows = conn_post.execute(
+                    "SELECT id, label FROM sealed_records ORDER BY id;"
+                ).fetchall()
+                if rows != seed_rows:
+                    vac_obs_diffs.append(
+                        f"compact --vacuum altered rows: got {rows!r}, expected {seed_rows!r}"
+                    )
+            finally:
+                conn_post.close()
+        except sqlite3.Error as exc:
+            vac_obs_diffs.append(f"compact --vacuum DB verification failed: {exc}")
+        if vac_obs_diffs:
+            compact_vac_res = CaseResult(
+                suite=compact_vac_res.suite,
+                case_id=compact_vac_res.case_id,
+                command=compact_vac_res.command,
+                passed=False,
+                expected_exit_code=compact_vac_res.expected_exit_code,
+                actual_exit_code=compact_vac_res.actual_exit_code,
+                diffs=[*compact_vac_res.diffs, *vac_obs_diffs],
+                normalized_output=compact_vac_res.normalized_output,
+                stderr=compact_vac_res.stderr,
+            )
+        results.append(compact_vac_res)
+
+    # 2. Healthy WAL CAS store: validate (--deep, --deep --blobs, --blobs), stats, and seal (has_external_blobs=True).
+    cas_payload = b"fsqlite-f2-cas-blob"
     with tempfile.TemporaryDirectory(prefix="fsqlite-conf-cli-wal-cas-") as tmp:
         root = Path(tmp)
         store_dir = root / "store"
-        materialize_wal_store(
-            store_dir, blobs_mode="cas", cas_payloads=[b"fsqlite-f2-cas-blob"]
+        cas_desc = materialize_wal_store(
+            store_dir,
+            blobs_mode="cas",
+            cas_payloads=[cas_payload],
+            seed_items=seed_rows,
         )
-        cas_matrix = [
-            (
-                "wal-cas-validate-deep",
-                ["validate", str(store_dir), "--deep", "--json"],
-                0,
-                "healthy",
-                None,
-                "deep",
-                {
+        cas_cases: list[dict[str, Any]] = [
+            {
+                "id": "wal-cas-validate-deep",
+                "args": ["validate", str(store_dir), "--deep", "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "depth": "deep",
+                "checks": {
                     "verified_checksums": None,
                     "verified_sqlite_integrity": True,
                     "verified_blobs": False,
                     "foreign_key_violations": 0,
+                    "present_snapshots": None,
+                    "reclaimed_snapshots": None,
                 },
-            ),
-            (
-                "wal-cas-validate-deep-blobs",
-                ["validate", str(store_dir), "--deep", "--blobs", "--json"],
-                0,
-                "healthy",
-                None,
-                "deep",
-                {
+                "desc": cas_desc,
+            },
+            {
+                "id": "wal-cas-validate-deep-blobs",
+                "args": ["validate", str(store_dir), "--deep", "--blobs", "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "depth": "deep",
+                "checks": {
                     "verified_checksums": None,
                     "verified_sqlite_integrity": True,
                     "verified_blobs": True,
                     "foreign_key_violations": 0,
+                    "present_snapshots": None,
+                    "reclaimed_snapshots": None,
                 },
-            ),
-            (
-                "wal-cas-validate-blobs-without-deep-rejected",
-                ["validate", str(store_dir), "--blobs", "--json"],
-                1,
-                "error",
-                "INVALID_ARGUMENT",
-                None,
-                None,
-            ),
+                "desc": cas_desc,
+            },
+            {
+                "id": "wal-cas-validate-blobs-without-deep-rejected",
+                "args": ["validate", str(store_dir), "--blobs", "--json"],
+                "exit": 1,
+                "state": "error",
+                "err": "INVALID_ARGUMENT",
+                "depth": None,
+                "checks": {k: None for k in CHECKS_REQUIRED_KEYS},
+                "desc": None,
+            },
+            {
+                "id": "wal-cas-stats",
+                "args": ["stats", str(store_dir), "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "depth": ("structural", None),
+                "checks": _UNSPECIFIED,
+                "desc": cas_desc,
+                "cmd_fields": {
+                    "stats.blobs_cas_count": 1,
+                    "stats.blobs_cas_bytes": len(cas_payload),
+                    "stats.wal_soft_limit_bytes": 67108864,
+                    "stats.snapshot_count": None,
+                    "stats.receipt_count": None,
+                },
+            },
         ]
-        for cid, args, ec, st, err_code, depth, checks in cas_matrix:
+        for spec in cas_cases:
             results.append(
                 _run_store_invocation(
                     suite="cli",
-                    case_id=cid,
+                    case_id=spec["id"],
                     cli_cmd=cli_cmd,
-                    subcommand_args=args,
+                    subcommand_args=spec["args"],
                     root_dir=root,
                     store_dir=store_dir,
-                    expected_exit_code=ec,
-                    expected_state=st,
-                    expected_error_code=err_code,
-                    expected_depth=depth,
-                    expected_checks=checks,
+                    expected_exit_code=spec["exit"],
+                    expected_state=spec["state"],
+                    expected_error_code=spec["err"],
+                    expected_depth=spec["depth"],
+                    expected_checks=spec["checks"],
+                    expected_descriptor=spec["desc"],
+                    expected_relocated=(False if spec["exit"] == 0 else _UNSPECIFIED),
+                    expected_command_fields=spec.get("cmd_fields"),
+                    read_only_guard_dir=store_dir,
+                    allow_wal_ro_sidecars=True,
                     taxonomy_codes=taxonomy_codes,
+                    cli_envelopes_schema=cli_envelopes_schema,
                     norm_spec=norm_spec,
                     timeout_seconds=timeout_seconds,
                 )
             )
 
-    # 3. Healthy snapshot store with legally reclaimed gen-1 snapshot (C11, C17).
+        # Seal WAL CAS store -> has_external_blobs=True + standalone DELETE DB.
+        seal_cas_dest = root / "sealed-wal-cas.sqlite"
+        seal_cas_res = _run_store_invocation(
+            suite="cli",
+            case_id="wal-cas-seal",
+            cli_cmd=cli_cmd,
+            subcommand_args=["seal", str(store_dir), str(seal_cas_dest), "--json"],
+            root_dir=root,
+            store_dir=store_dir,
+            expected_exit_code=0,
+            expected_state="healthy",
+            expected_error_code=None,
+            expected_depth=None,
+            expected_checks=_UNSPECIFIED,
+            expected_descriptor=cas_desc,
+            expected_relocated=False,
+            expected_command_fields={
+                "seal.dest": seal_cas_dest,
+                "seal.export_scope": "database-only",
+                "seal.has_external_blobs": True,
+                "seal.foreign_key_violations": 0,
+            },
+            taxonomy_codes=taxonomy_codes,
+            cli_envelopes_schema=cli_envelopes_schema,
+            norm_spec=norm_spec,
+            timeout_seconds=timeout_seconds,
+        )
+        seal_cas_obs = _verify_sealed_export(
+            seal_cas_dest,
+            expected_rows=seed_rows,
+            permission_bits_ok=(permission_bits_ok and not skip_permission_bits),
+        )
+        if seal_cas_obs:
+            seal_cas_res = CaseResult(
+                suite=seal_cas_res.suite,
+                case_id=seal_cas_res.case_id,
+                command=seal_cas_res.command,
+                passed=False,
+                expected_exit_code=seal_cas_res.expected_exit_code,
+                actual_exit_code=seal_cas_res.actual_exit_code,
+                diffs=[*seal_cas_res.diffs, *seal_cas_obs],
+                normalized_output=seal_cas_res.normalized_output,
+                stderr=seal_cas_res.stderr,
+            )
+        results.append(seal_cas_res)
+
+    # 3. Healthy snapshot store (reclaimed gen 1): info, validate --deep, stats, doctor,
+    #    seal (zero writes on snapshot source, has_external_blobs=False), AND permission-enforced
+    #    0555 read-only tree checks (A12).
     with tempfile.TemporaryDirectory(prefix="fsqlite-conf-cli-snap-") as tmp:
         root = Path(tmp)
         store_dir = root / "store"
-        materialize_snapshot_store(
-            store_dir, generations=2, reclaim_generations=(1,)
+        snap_desc = materialize_snapshot_store(
+            store_dir, generations=2, reclaim_generations=(1,), seed_items=seed_rows
         )
-        results.append(
-            _run_store_invocation(
+        try:
+            snap_cases: list[dict[str, Any]] = [
+                {
+                    "id": "snapshot-reclaimed-info",
+                    "args": ["info", str(store_dir), "--json"],
+                    "depth": "structural",
+                    "checks": {
+                        "verified_checksums": False,
+                        "verified_sqlite_integrity": False,
+                        "verified_blobs": None,
+                        "foreign_key_violations": None,
+                        "present_snapshots": None,
+                        "reclaimed_snapshots": None,
+                    },
+                    "cmd_fields": {"wal_bytes": None, "head_version": 2, "revision": None},
+                },
+                {
+                    "id": "snapshot-reclaimed-validate-deep",
+                    "args": ["validate", str(store_dir), "--deep", "--json"],
+                    "depth": "deep",
+                    "checks": {
+                        "verified_checksums": True,
+                        "verified_sqlite_integrity": True,
+                        "verified_blobs": None,
+                        "foreign_key_violations": 0,
+                        "present_snapshots": 1,
+                        "reclaimed_snapshots": 1,
+                    },
+                },
+                {
+                    "id": "snapshot-reclaimed-stats",
+                    "args": ["stats", str(store_dir), "--json"],
+                    "depth": ("structural", None),
+                    "checks": _UNSPECIFIED,
+                    "cmd_fields": {
+                        "stats.wal_bytes": None,
+                        "stats.wal_soft_limit_bytes": None,
+                        "stats.snapshot_count": 1,
+                        "stats.receipt_count": 2,
+                    },
+                },
+                {
+                    "id": "snapshot-reclaimed-doctor",
+                    "args": ["doctor", str(store_dir), "--json"],
+                    "depth": "structural",
+                    "checks": _UNSPECIFIED,
+                },
+            ]
+            for spec in snap_cases:
+                results.append(
+                    _run_store_invocation(
+                        suite="cli",
+                        case_id=spec["id"],
+                        cli_cmd=cli_cmd,
+                        subcommand_args=spec["args"],
+                        root_dir=root,
+                        store_dir=store_dir,
+                        expected_exit_code=0,
+                        expected_state="healthy",
+                        expected_error_code=None,
+                        expected_depth=spec["depth"],
+                        expected_checks=spec["checks"],
+                        expected_descriptor=snap_desc,
+                        expected_relocated=False,
+                        expected_command_fields=spec.get("cmd_fields"),
+                        read_only_guard_dir=store_dir,
+                        taxonomy_codes=taxonomy_codes,
+                        cli_envelopes_schema=cli_envelopes_schema,
+                        norm_spec=norm_spec,
+                        timeout_seconds=timeout_seconds,
+                    )
+                )
+
+            # Seal snapshot store: zero writes on snapshot source + valid 0600 DELETE SQLite export.
+            seal_snap_dest = root / "sealed-snapshot.sqlite"
+            seal_snap_res = _run_store_invocation(
                 suite="cli",
-                case_id="snapshot-reclaimed-validate-deep",
+                case_id="snapshot-seal",
                 cli_cmd=cli_cmd,
-                subcommand_args=["validate", str(store_dir), "--deep", "--json"],
+                subcommand_args=["seal", str(store_dir), str(seal_snap_dest), "--json"],
                 root_dir=root,
                 store_dir=store_dir,
                 expected_exit_code=0,
                 expected_state="healthy",
                 expected_error_code=None,
-                expected_depth="deep",
-                expected_checks={
-                    "verified_checksums": True,
-                    "verified_sqlite_integrity": True,
-                    "verified_blobs": None,
-                    "foreign_key_violations": 0,
-                    "present_snapshots": 1,
-                    "reclaimed_snapshots": 1,
+                expected_depth=None,
+                expected_checks=_UNSPECIFIED,
+                expected_descriptor=snap_desc,
+                expected_relocated=False,
+                expected_command_fields={
+                    "seal.dest": seal_snap_dest,
+                    "seal.export_scope": "database-only",
+                    "seal.has_external_blobs": False,
+                    "seal.foreign_key_violations": 0,
                 },
+                read_only_guard_dir=store_dir,
                 taxonomy_codes=taxonomy_codes,
+                cli_envelopes_schema=cli_envelopes_schema,
                 norm_spec=norm_spec,
                 timeout_seconds=timeout_seconds,
             )
-        )
+            seal_snap_obs = _verify_sealed_export(
+                seal_snap_dest,
+                expected_rows=seed_rows,
+                permission_bits_ok=(permission_bits_ok and not skip_permission_bits),
+            )
+            if seal_snap_obs:
+                seal_snap_res = CaseResult(
+                    suite=seal_snap_res.suite,
+                    case_id=seal_snap_res.case_id,
+                    command=seal_snap_res.command,
+                    passed=False,
+                    expected_exit_code=seal_snap_res.expected_exit_code,
+                    actual_exit_code=seal_snap_res.actual_exit_code,
+                    diffs=[*seal_snap_res.diffs, *seal_snap_obs],
+                    normalized_output=seal_snap_res.normalized_output,
+                    stderr=seal_snap_res.stderr,
+                )
+            results.append(seal_snap_res)
 
-    # 4. Unified CLI gc flag matrix (E7): bare, --dry-run, --quiescent, --dry-run --quiescent
-    #    preview (exit 0, zero deletions); --apply alone -> QuiescenceRequiredError (exit 1);
-    #    --dry-run --apply -> InvalidArgumentError (exit 1); --retain 0 -> InvalidArgumentError;
-    #    ONLY --apply --quiescent deletes.
+            # Permission-enforced 0555/0444 read-only snapshot tree (A12).
+            if permission_bits_ok and not skip_permission_bits:
+                _chmod_tree_readonly(store_dir)
+                for ro_id, ro_args, ro_depth in (
+                    ("snapshot-ro-0555-info", ["info", str(store_dir), "--json"], "structural"),
+                    ("snapshot-ro-0555-validate", ["validate", str(store_dir), "--json"], "structural"),
+                    (
+                        "snapshot-ro-0555-validate-deep",
+                        ["validate", str(store_dir), "--deep", "--json"],
+                        "deep",
+                    ),
+                ):
+                    results.append(
+                        _run_store_invocation(
+                            suite="cli",
+                            case_id=ro_id,
+                            cli_cmd=cli_cmd,
+                            subcommand_args=ro_args,
+                            root_dir=root,
+                            store_dir=store_dir,
+                            expected_exit_code=0,
+                            expected_state="healthy",
+                            expected_error_code=None,
+                            expected_depth=ro_depth,
+                            expected_checks=_UNSPECIFIED,
+                            expected_descriptor=snap_desc,
+                            expected_relocated=False,
+                            read_only_guard_dir=store_dir,
+                            taxonomy_codes=taxonomy_codes,
+                            cli_envelopes_schema=cli_envelopes_schema,
+                            norm_spec=norm_spec,
+                            timeout_seconds=timeout_seconds,
+                        )
+                    )
+        finally:
+            _restore_tree_permissions(root)
+
+    # 4. Strictly mount-only fsinspect inside --suite cli so all 8 published commands are exercised.
+    results.extend(
+        _run_fsinspect_suite(
+            cli_cmd,
+            taxonomy_codes,
+            cli_envelopes_schema,
+            norm_spec,
+            permission_bits_ok=permission_bits_ok,
+            skip_permission_bits=skip_permission_bits,
+            timeout_seconds=timeout_seconds,
+            suite_name="cli",
+            include_eacces=False,
+        )
+    )
+
+    # 5. Unified CLI gc flag matrix (E7, A12): preview & refusal zero-mutation guards +
+    #    --apply --quiescent --retain 1 observable on-disk reclamation & preserved receipts.
     with tempfile.TemporaryDirectory(prefix="fsqlite-conf-cli-gc-") as tmp:
         root = Path(tmp)
         store_dir = root / "store"
-        materialize_snapshot_store(store_dir, generations=2)
-        gc_matrix = [
-            ("gc-bare-preview", ["gc", str(store_dir), "--retain", "1", "--json"], 0, "healthy", None),
-            ("gc-dry-run-preview", ["gc", str(store_dir), "--dry-run", "--retain", "1", "--json"], 0, "healthy", None),
-            ("gc-quiescent-preview", ["gc", str(store_dir), "--quiescent", "--retain", "1", "--json"], 0, "healthy", None),
-            ("gc-dry-run-quiescent-preview", ["gc", str(store_dir), "--dry-run", "--quiescent", "--retain", "1", "--json"], 0, "healthy", None),
-            ("gc-apply-alone-rejected", ["gc", str(store_dir), "--apply", "--retain", "1", "--json"], 1, "error", "QUIESCENCE_REQUIRED"),
-            ("gc-dry-run-apply-rejected", ["gc", str(store_dir), "--dry-run", "--apply", "--json"], 1, "error", "INVALID_ARGUMENT"),
-            ("gc-dry-run-apply-quiescent-rejected", ["gc", str(store_dir), "--dry-run", "--apply", "--quiescent", "--json"], 1, "error", "INVALID_ARGUMENT"),
-            ("gc-retain-zero-rejected", ["gc", str(store_dir), "--retain", "0", "--json"], 1, "error", "INVALID_ARGUMENT"),
-            ("gc-apply-quiescent-deletes", ["gc", str(store_dir), "--apply", "--quiescent", "--retain", "1", "--json"], 0, "healthy", None),
+        gc_desc = materialize_snapshot_store(store_dir, generations=2)
+        m1_path = store_dir / "commits" / "000000000001.json"
+        m2_path = store_dir / "commits" / "000000000002.json"
+        m1_bytes = m1_path.read_bytes()
+        m2_bytes = m2_path.read_bytes()
+        m1 = load_json_strict(m1_path)
+        m2 = load_json_strict(m2_path)
+        gen1_snap = store_dir / "snapshots" / m1["snapshot"]
+        gen2_snap = store_dir / "snapshots" / m2["snapshot"]
+        gen2_sha = hashlib.sha256(gen2_snap.read_bytes()).hexdigest()
+
+        gc_readonly_cases: list[dict[str, Any]] = [
+            {
+                "id": "gc-bare-preview",
+                "args": ["gc", str(store_dir), "--retain", "1", "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "desc": gc_desc,
+                "cmd_fields": {
+                    "gc.dry_run": True,
+                    "gc.quiescent": False,
+                    "gc.retain": 1,
+                    "gc.reclaimable_snapshots": 1,
+                    "gc.deleted_snapshots": 0,
+                    "gc.retained_receipts": 2,
+                },
+            },
+            {
+                "id": "gc-dry-run-preview",
+                "args": ["gc", str(store_dir), "--dry-run", "--retain", "1", "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "desc": gc_desc,
+                "cmd_fields": {
+                    "gc.dry_run": True,
+                    "gc.quiescent": False,
+                    "gc.retain": 1,
+                    "gc.reclaimable_snapshots": 1,
+                    "gc.deleted_snapshots": 0,
+                    "gc.retained_receipts": 2,
+                },
+            },
+            {
+                "id": "gc-quiescent-preview",
+                "args": ["gc", str(store_dir), "--quiescent", "--retain", "1", "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "desc": gc_desc,
+                "cmd_fields": {
+                    "gc.dry_run": True,
+                    "gc.quiescent": True,
+                    "gc.retain": 1,
+                    "gc.reclaimable_snapshots": 1,
+                    "gc.deleted_snapshots": 0,
+                    "gc.retained_receipts": 2,
+                },
+            },
+            {
+                "id": "gc-dry-run-quiescent-preview",
+                "args": ["gc", str(store_dir), "--dry-run", "--quiescent", "--retain", "1", "--json"],
+                "exit": 0,
+                "state": "healthy",
+                "err": None,
+                "desc": gc_desc,
+                "cmd_fields": {
+                    "gc.dry_run": True,
+                    "gc.quiescent": True,
+                    "gc.retain": 1,
+                    "gc.reclaimable_snapshots": 1,
+                    "gc.deleted_snapshots": 0,
+                    "gc.retained_receipts": 2,
+                },
+            },
+            {
+                "id": "gc-apply-alone-rejected",
+                "args": ["gc", str(store_dir), "--apply", "--retain", "1", "--json"],
+                "exit": 1,
+                "state": "error",
+                "err": "QUIESCENCE_REQUIRED",
+                "desc": _UNSPECIFIED,
+            },
+            {
+                "id": "gc-dry-run-apply-rejected",
+                "args": ["gc", str(store_dir), "--dry-run", "--apply", "--json"],
+                "exit": 1,
+                "state": "error",
+                "err": "INVALID_ARGUMENT",
+                "desc": _UNSPECIFIED,
+            },
+            {
+                "id": "gc-dry-run-apply-quiescent-rejected",
+                "args": ["gc", str(store_dir), "--dry-run", "--apply", "--quiescent", "--json"],
+                "exit": 1,
+                "state": "error",
+                "err": "INVALID_ARGUMENT",
+                "desc": _UNSPECIFIED,
+            },
+            {
+                "id": "gc-retain-zero-rejected",
+                "args": ["gc", str(store_dir), "--retain", "0", "--json"],
+                "exit": 1,
+                "state": "error",
+                "err": "INVALID_ARGUMENT",
+                "desc": _UNSPECIFIED,
+            },
         ]
-        for cid, args, ec, st, err_code in gc_matrix:
+        for spec in gc_readonly_cases:
             results.append(
                 _run_store_invocation(
                     suite="cli",
-                    case_id=cid,
+                    case_id=spec["id"],
                     cli_cmd=cli_cmd,
-                    subcommand_args=args,
+                    subcommand_args=spec["args"],
                     root_dir=root,
                     store_dir=store_dir,
-                    expected_exit_code=ec,
-                    expected_state=st,
-                    expected_error_code=err_code,
-                    expected_depth=None,
-                    expected_checks=None,
+                    expected_exit_code=spec["exit"],
+                    expected_state=spec["state"],
+                    expected_error_code=spec["err"],
+                    expected_depth=(None if spec["exit"] == 0 else _UNSPECIFIED),
+                    expected_checks=(
+                        _UNSPECIFIED
+                        if spec["exit"] == 0
+                        else {k: None for k in CHECKS_REQUIRED_KEYS}
+                    ),
+                    expected_descriptor=spec["desc"],
+                    expected_relocated=(False if spec["exit"] == 0 else _UNSPECIFIED),
+                    expected_command_fields=spec.get("cmd_fields"),
+                    read_only_guard_dir=store_dir,
                     taxonomy_codes=taxonomy_codes,
+                    cli_envelopes_schema=cli_envelopes_schema,
                     norm_spec=norm_spec,
                     timeout_seconds=timeout_seconds,
                 )
             )
+
+        # Destructive quiescent GC: assert actual on-disk reclamation & preserved permanent receipts!
+        gc_apply_res = _run_store_invocation(
+            suite="cli",
+            case_id="gc-apply-quiescent-deletes",
+            cli_cmd=cli_cmd,
+            subcommand_args=["gc", str(store_dir), "--apply", "--quiescent", "--retain", "1", "--json"],
+            root_dir=root,
+            store_dir=store_dir,
+            expected_exit_code=0,
+            expected_state="healthy",
+            expected_error_code=None,
+            expected_depth=None,
+            expected_checks=_UNSPECIFIED,
+            expected_descriptor=gc_desc,
+            expected_relocated=False,
+            expected_command_fields={
+                "gc.dry_run": False,
+                "gc.quiescent": True,
+                "gc.retain": 1,
+                "gc.deleted_snapshots": 1,
+                "gc.retained_receipts": 2,
+            },
+            taxonomy_codes=taxonomy_codes,
+            cli_envelopes_schema=cli_envelopes_schema,
+            norm_spec=norm_spec,
+            timeout_seconds=timeout_seconds,
+        )
+        gc_obs_diffs: list[str] = []
+        if gen1_snap.exists():
+            gc_obs_diffs.append(
+                f"gc --apply --quiescent --retain 1 failed to reclaim historical snapshot {gen1_snap.name}"
+            )
+        if not gen2_snap.is_file():
+            gc_obs_diffs.append(
+                f"gc --apply --quiescent --retain 1 deleted HEAD snapshot {gen2_snap.name}"
+            )
+        elif hashlib.sha256(gen2_snap.read_bytes()).hexdigest() != gen2_sha:
+            gc_obs_diffs.append(
+                f"gc --apply --quiescent --retain 1 altered HEAD snapshot {gen2_snap.name}"
+            )
+        if not m1_path.is_file() or m1_path.read_bytes() != m1_bytes:
+            gc_obs_diffs.append("gc --apply --quiescent altered or deleted permanent receipt commits/000000000001.json")
+        if not m2_path.is_file() or m2_path.read_bytes() != m2_bytes:
+            gc_obs_diffs.append("gc --apply --quiescent altered or deleted permanent receipt commits/000000000002.json")
+        if gc_obs_diffs:
+            gc_apply_res = CaseResult(
+                suite=gc_apply_res.suite,
+                case_id=gc_apply_res.case_id,
+                command=gc_apply_res.command,
+                passed=False,
+                expected_exit_code=gc_apply_res.expected_exit_code,
+                actual_exit_code=gc_apply_res.actual_exit_code,
+                diffs=[*gc_apply_res.diffs, *gc_obs_diffs],
+                normalized_output=gc_apply_res.normalized_output,
+                stderr=gc_apply_res.stderr,
+            )
+        results.append(gc_apply_res)
 
     return results
 
@@ -4228,16 +6633,63 @@ def run_cli_conformance(
     skip_permission_bits: bool = False,
     timeout_seconds: float = 30.0,
 ) -> ConformanceRunResult:
-    """Drive any black-box fsqlite CLI implementation against the f2.0 corpus."""
+    """Drive any black-box fsqlite CLI implementation against the manifest-resolved f2.0 corpus."""
     if suite not in VALID_SUITES:
         raise ValueError(f"Unknown suite {suite!r}; expected one of {VALID_SUITES}")
     if not cli_cmd:
         raise ValueError("cli_cmd must contain at least one executable token")
 
     root = _resolve_conformance_dir(conformance_dir)
-    taxonomy_raw = load_json_strict(root / "schemas" / "error-taxonomy.json")
+    manifest_errors: list[str] = []
+    try:
+        manifest = load_manifest(root)
+    except (FileNotFoundError, ConformanceError, OSError) as exc:
+        return ConformanceRunResult(
+            ok=False,
+            cli=list(cli_cmd),
+            suite=suite,
+            passed=0,
+            failed=1,
+            skipped=0,
+            results=[
+                CaseResult(
+                    suite=suite,
+                    case_id="manifest-discovery",
+                    command=[],
+                    passed=False,
+                    diffs=[f"manifest.json load failed: {exc}"],
+                )
+            ],
+            covered_commands=[],
+            uncovered_commands=list(PUBLISHED_CLI_SUBCOMMANDS),
+        )
+
+    layout = _resolve_manifest_layout(root, manifest, manifest_errors)
+    if layout is None or manifest_errors:
+        return ConformanceRunResult(
+            ok=False,
+            cli=list(cli_cmd),
+            suite=suite,
+            passed=0,
+            failed=1,
+            skipped=0,
+            results=[
+                CaseResult(
+                    suite=suite,
+                    case_id="manifest-discovery",
+                    command=[],
+                    passed=False,
+                    diffs=manifest_errors or ["failed to resolve manifest layout"],
+                )
+            ],
+            covered_commands=[],
+            uncovered_commands=list(PUBLISHED_CLI_SUBCOMMANDS),
+        )
+
+    taxonomy_raw = load_json_strict(layout.error_taxonomy)
     taxonomy_codes = _extract_error_taxonomy_codes(taxonomy_raw)
-    norm_spec = load_json_strict(root / "schemas" / "normalization.json")
+    cli_envelopes_schema = load_json_strict(layout.cli_envelopes)
+    norm_spec = load_json_strict(layout.normalization)
 
     env_skip = os.environ.get("FSQLITE_TEST_ALLOW_NO_PERMISSION_BITS") == "1"
     effective_skip_perm = skip_permission_bits or env_skip
@@ -4247,7 +6699,13 @@ def run_cli_conformance(
     if suite in ("strict-json", "all"):
         results.extend(
             _run_strict_json_suite(
-                cli_cmd, root, taxonomy_codes, norm_spec, timeout_seconds
+                cli_cmd,
+                root,
+                layout.strict_json,
+                taxonomy_codes,
+                cli_envelopes_schema,
+                norm_spec,
+                timeout_seconds,
             )
         )
     if suite in ("recognition", "all"):
@@ -4255,7 +6713,10 @@ def run_cli_conformance(
             _run_recognition_suite(
                 cli_cmd,
                 root,
+                layout.recognition,
+                layout.strict_json.parent,
                 taxonomy_codes,
+                cli_envelopes_schema,
                 norm_spec,
                 permission_bits_ok=perm_ok,
                 skip_permission_bits=effective_skip_perm,
@@ -4266,6 +6727,8 @@ def run_cli_conformance(
         results.extend(
             _run_fsinspect_suite(
                 cli_cmd,
+                taxonomy_codes,
+                cli_envelopes_schema,
                 norm_spec,
                 permission_bits_ok=perm_ok,
                 skip_permission_bits=effective_skip_perm,
@@ -4275,7 +6738,46 @@ def run_cli_conformance(
     if suite in ("cli", "all"):
         results.extend(
             _run_cli_contract_suite(
-                cli_cmd, taxonomy_codes, norm_spec, timeout_seconds
+                cli_cmd,
+                taxonomy_codes,
+                cli_envelopes_schema,
+                norm_spec,
+                permission_bits_ok=perm_ok,
+                skip_permission_bits=effective_skip_perm,
+                timeout_seconds=timeout_seconds,
+            )
+        )
+
+    # Track invoked CLI subcommands vs manifest.json cli_adapter_contract.subcommands (A12).
+    cli_len = len(cli_cmd)
+    invoked_cmds: set[str] = set()
+    for r in results:
+        if not r.skipped and len(r.command) > cli_len:
+            invoked_cmds.add(str(r.command[cli_len]))
+    covered = [c for c in layout.subcommands if c in invoked_cmds]
+    uncovered = [c for c in layout.subcommands if c not in invoked_cmds]
+
+    if suite in ("cli", "all") and uncovered:
+        results.append(
+            CaseResult(
+                suite=suite,
+                case_id="cli-subcommand-coverage",
+                command=[],
+                passed=False,
+                diffs=[
+                    f"published manifest subcommands not exercised: {uncovered}"
+                ],
+            )
+        )
+
+    if not results or all(r.skipped for r in results):
+        results.append(
+            CaseResult(
+                suite=suite,
+                case_id="empty-conformance-selection",
+                command=[],
+                passed=False,
+                diffs=[f"suite {suite!r} executed 0 conformance checks"],
             )
         )
 
@@ -4284,13 +6786,15 @@ def run_cli_conformance(
     failed_count = sum(1 for r in results if not r.passed)
 
     return ConformanceRunResult(
-        ok=failed_count == 0,
+        ok=(failed_count == 0 and passed_count > 0),
         cli=list(cli_cmd),
         suite=suite,
         passed=passed_count,
         failed=failed_count,
         skipped=skipped_count,
         results=results,
+        covered_commands=covered,
+        uncovered_commands=uncovered,
     )
 
 
@@ -4315,8 +6819,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         nargs=argparse.REMAINDER,
         metavar="CMD",
         help=(
-            "Target fsqlite CLI command tokens to drive (place other runner flags "
-            "before --cli, e.g. --suite all --cli uv run fsqlite)."
+            "Target fsqlite CLI command tokens as separate argv items (place other runner "
+            "flags before --cli, e.g. --suite all --cli uv run --directory packages/python "
+            "--frozen fsqlite or --cli node packages/typescript/dist/cli.js)."
         ),
     )
     parser.add_argument(

@@ -34,6 +34,7 @@ def _make_proc(
     pid: int = 1001,
     pid_start: int | None = 50_000,
     pid_start_unit: str | None = "linux_jiffies",
+    platform: str = "linux",
 ) -> pm.ProcessIdentity:
     return pm.ProcessIdentity(
         host=host,
@@ -42,6 +43,7 @@ def _make_proc(
         pid=pid,
         pid_start=pid_start,
         pid_start_unit=pid_start_unit,
+        platform=platform,  # type: ignore[arg-type]
     )
 
 
@@ -69,10 +71,12 @@ def _commit_custom_snapshot(
     actor: str = "writer",
     blob_pointers: list[str] | None = None,
     blob_refs_valid: bool = True,
+    blob_refs: dict[str, object] | None = None,
+    tables: dict[str, object] | None = None,
     sync_commits: bool = True,
     corrupt_snapshot_bytes: bytes | None = None,
 ) -> tuple[int, str]:
-    """Commit the next snapshot generation with explicit CAS pointers/registry state."""
+    """Commit the next snapshot generation with explicit CAS tables/registry state."""
     desc = fs.read_json(f"{store_dir}/fsqlite.json")
     head, _ = pm.resolve_head(fs, store_dir)
     manifest, db = pm.verify_snapshot_entry(
@@ -84,9 +88,21 @@ def _commit_custom_snapshot(
     )
     new_db = json.loads(json.dumps(db))
     new_db["counter"] = int(new_db["counter"]) + 1
-    if blob_pointers is not None:
-        new_db["blob_pointers"] = list(blob_pointers)
-    if desc["blobs_mode"] == "cas":
+    if tables is not None:
+        new_db["tables"] = json.loads(json.dumps(tables))
+    elif blob_pointers is not None:
+        new_db["tables"] = {
+            "docs": {
+                "columns": ["id", "blob_sha256"],
+                "rows": [
+                    {"id": idx, "blob_sha256": h}
+                    for idx, h in enumerate(blob_pointers, start=1)
+                ],
+            }
+        }
+    if blob_refs is not None:
+        new_db["fsqlite_blob_refs"] = json.loads(json.dumps(blob_refs))
+    elif desc["blobs_mode"] == "cas":
         new_db["fsqlite_blob_refs"] = (
             {"registry_version": 1, "columns": [["docs", "blob_sha256"]]}
             if blob_refs_valid
@@ -232,8 +248,8 @@ class TestModel1InitProtocol(unittest.TestCase):
     def test_crash_before_and_after_gen1_link_recovers_cleanly(self) -> None:
         opts = pm.StoreOptions(engine="snapshot", blobs_mode="none", schema_version=3)
         for stop_step in (
-            "link_gen1",
-            "sync_gen1_commits",
+            "link_commit",
+            "sync_commit_dir",
             "publish_descriptor",
             "sync_descriptor_and_cleanup",
         ):
@@ -385,7 +401,7 @@ class TestModel1InitProtocol(unittest.TestCase):
             generated_store_id="sid-syncfail",
             generated_attempt_id="att-syncfail",
         )
-        _step_until(s1, "sync_gen1_commits")
+        _step_until(s1, "sync_commit_dir")
         fs.add_fault(pm.FaultRule(op="sync_dir", path_contains="/commits", kind="io_error", errno="EIO"))
         out = s1.run()
 
@@ -566,7 +582,7 @@ class TestModel1InitProtocol(unittest.TestCase):
             generated_store_id="sid-e1-bug",
             generated_attempt_id="att-a",
         )
-        _step_until(s_a, "link_gen1")
+        _step_until(s_a, "link_commit")
         fs5.advance_clock(60_001)
         s_b_bug = pm.InitSession(
             fs5,
@@ -579,7 +595,7 @@ class TestModel1InitProtocol(unittest.TestCase):
             generated_attempt_id="att-b",
             bug_mode=pm.InitFaultMode(delete_other_unlinked_gen1_in_branch_b=True),
         )
-        _step_until(s_b_bug, "link_gen1")
+        _step_until(s_b_bug, "link_commit")
         # Buggy B deleted A's unlinked gen-1 snapshot; A now wakes up and links slot 1!
         self.assertFalse(fs5.is_file("/store/snapshots/000000000001-att-a.sqlite"))
         s_a.step()  # link_gen1 wins slot 1 pointing to deleted snapshot!
@@ -683,7 +699,7 @@ class TestModel1InitProtocol(unittest.TestCase):
                     generated_store_id="sid-e1",
                     generated_attempt_id="att-a",
                 )
-                _step_until(s_a, "link_gen1")
+                _step_until(s_a, "link_commit")
 
                 # TTL expires while A is paused; B reclaims init.lock and enters Branch B with fresh UUID att-b.
                 fs.advance_clock(60_001)
@@ -697,7 +713,7 @@ class TestModel1InitProtocol(unittest.TestCase):
                     generated_store_id="sid-unused",
                     generated_attempt_id="att-b",
                 )
-                _step_until(s_b, "link_gen1")
+                _step_until(s_b, "link_commit")
 
                 # E1: B MUST NOT have deleted A's unlinked snapshot or tmp manifest!
                 self.assertTrue(fs.is_file("/store/snapshots/000000000001-att-a.sqlite"))
@@ -1048,13 +1064,25 @@ class TestModel3InboxCoalescing(unittest.TestCase):
 
         self.assertEqual(
             cut_names,
-            ["scan", "stage_commit", "link_commit", "sync_commit_dir", "post_unlink_inbox", "post_sync_inbox"],
+            [
+                "scan",
+                "stage_commit",
+                "sync_parent_commits_dir",
+                "link_commit",
+                "sync_commit_dir",
+                "cleanup_temp_or_loser",
+                "post_unlink_inbox",
+                "post_sync_inbox",
+            ],
         )
         self.assertIsInstance(drainer.outcome, pm.Ack)
         self.assertEqual(pm.list_pending_envelopes(fs), [])
 
-        # Now test InboxPrunerSession across every step too.
-        pruner = pm.InboxPrunerSession(fs, "pruner-1", ["env-1", "env-2"])
+        # Now test InboxPrunerSession across every step once replay window expires.
+        fs.advance_clock(60_000)
+        pruner = pm.InboxPrunerSession(
+            fs, "pruner-1", ["env-1", "env-2"], replay_window_ms=60_000
+        )
         while not pruner.done:
             pruner.step()
             pm.assert_inbox_exactly_once_across_crashes(fs, expected)
@@ -1062,7 +1090,7 @@ class TestModel3InboxCoalescing(unittest.TestCase):
         self.assertIsInstance(pruner.outcome, pm.Ack)
         _, head_db = pm.assert_snapshot_store_invariants(fs)
         self.assertEqual(head_db["applied_events"], ["env-1", "env-2"])
-        self.assertEqual(head_db["fsqlite_inbox_applied"], [])
+        self.assertEqual(head_db["fsqlite_inbox_applied"], {})
 
     def test_fast_path_unlink_and_unsynced_inbox_prune_cuts_preserve_exact_once(self) -> None:
         # 1. Fast-path idempotent unlink when D1 pauses right after link_commit (unsynced!).
@@ -1092,13 +1120,27 @@ class TestModel3InboxCoalescing(unittest.TestCase):
         _step_until(d3, "post_sync_inbox")  # unlink(inbox/e-prune.json) is live but UNSYNCED!
         self.assertFalse(fs2.is_file("/store/inbox/e-prune.json"))
 
-        pruner = pm.InboxPrunerSession(fs2, "pruner-safe", ["e-prune"])
+        fs2.advance_clock(60_000)
+        pruner = pm.InboxPrunerSession(
+            fs2, "pruner-safe", ["e-prune"], replay_window_ms=60_000
+        )
         prune_steps: list[str] = []
         while not pruner.done:
             prune_steps.append(pruner.next_step_name)
             pruner.step()
             pm.assert_inbox_exactly_once_across_crashes(fs2, {"e-prune"})
-        self.assertEqual(prune_steps, ["check_absence", "sync_inbox_absence", "commit_prune"])
+        self.assertEqual(
+            prune_steps,
+            [
+                "check_absence",
+                "sync_inbox_absence",
+                "stage_prune",
+                "sync_parent_commits_dir",
+                "link_commit",
+                "sync_commit_dir",
+                "cleanup_temp_or_loser",
+            ],
+        )
 
     def test_concurrent_drainers_and_sync_failure_preserve_inbox(self) -> None:
         fs = pm.CrashableFS(local_locks=False)
@@ -1161,10 +1203,12 @@ class TestModel3InboxCoalescing(unittest.TestCase):
         pm.produce_inbox_envelope(fs3, "e-dup")
         d_u = pm.InboxDrainerSession(fs3, "d-u")
         _step_until(d_u, "post_sync_inbox")  # unlink(inbox/e-dup.json) is UNSYNCED!
+        fs3.advance_clock(60_000)
         p_bug = pm.InboxPrunerSession(
             fs3,
             "p-bug",
             ["e-dup"],
+            replay_window_ms=60_000,
             bug_mode=pm.InboxFaultMode(skip_sync_inbox_before_prune=True),
         )
         self.assertIsInstance(p_bug.run(), pm.Ack)
@@ -2085,6 +2129,1239 @@ class TestModel5CasBlobsAndGC(unittest.TestCase):
         self.assertFalse(fs.is_file("/store/snapshots/000000000001-init.sqlite"))
         self.assertFalse(fs.is_file(f"/store/blobs/cas/{h1[:2]}/{h1}"))
         self.assertTrue(fs.is_file(f"/store/blobs/cas/{h2[:2]}/{h2}"))
+
+
+# ---------------------------------------------------------------------------
+# PR #2 Review A Regression & Invariant Suite (A1–A10)
+# ---------------------------------------------------------------------------
+
+
+class TestReviewAFindings(unittest.TestCase):
+    # --- A1: Predecessor sync_dir(commits/) barrier & two-writer interleavings ---
+
+    def test_a1_predecessor_sync_dir_two_writer_step_interleavings_zero_gaps(self) -> None:
+        # 1. Explicit Review A schedule: A paused right before post-link sync_commit_dir
+        #    while B reads visible gen 2 and steps up to (excluding) sync_commit_dir for gen 3!
+        fs = pm.CrashableFS(local_locks=False)
+        pm.bootstrap_snapshot_store(fs, initial_counter=0)
+        w_a = pm.SnapshotCounterWriter(fs, "writer-A", delta=1)
+        w_b = pm.SnapshotCounterWriter(fs, "writer-B", delta=1)
+
+        _step_until(w_a, "sync_commit_dir")  # gen 2 linked, UNSYNCED
+        self.assertTrue(fs.is_file("/store/commits/000000000002.json"))
+        _step_until(w_b, "sync_commit_dir")  # B ran sync_parent_commits_dir (durable gen 2!), linked gen 3
+        self.assertTrue(fs.is_file("/store/commits/000000000003.json"))
+
+        variants = fs.crash_variants()
+        self.assertGreaterEqual(len(variants), 2)
+        for variant in variants:
+            head, _ = pm.assert_snapshot_store_invariants(variant)
+            self.assertIn(head, (2, 3))
+            # Gen 2 MUST already be durable whenever gen 3 exists (and in fact across all variants).
+            self.assertTrue(variant.is_file("/store/commits/000000000002.json"))
+
+        out_a = w_a.run()
+        out_b = w_b.run()
+        self.assertEqual(out_a, pm.Ack(version=2, value="writer-A-a1"))
+        self.assertEqual(out_b, pm.Ack(version=3, value="writer-B-a1"))
+        for variant in fs.crash_variants():
+            head, head_db = pm.assert_snapshot_store_invariants(
+                variant,
+                acked_versions={2, 3},
+                acked_attempts={2: "writer-A-a1", 3: "writer-B-a1"},
+            )
+            self.assertEqual(head, 3)
+            self.assertEqual(head_db["counter"], 2)
+
+        # 2. Bounded two-writer step-interleaving sweep across EVERY step prefix (a_steps, b_steps)
+        #    and both completion orders, asserting complete gap-free prefix + acked attempts
+        #    across 100% of crash_variants() at EVERY single prefix!
+        prefixes_checked = 0
+        for a_prefix in range(0, 7):
+            for b_prefix in range(0, 7):
+                for finish_order in ("AB", "BA"):
+                    fs_i = pm.CrashableFS(local_locks=False)
+                    pm.bootstrap_snapshot_store(fs_i, initial_counter=0)
+                    wa = pm.SnapshotCounterWriter(fs_i, "A", delta=1, retryable=True)
+                    wb = pm.SnapshotCounterWriter(fs_i, "B", delta=1, retryable=True)
+                    acked: dict[int, str] = {}
+
+                    def _check_all_variants(
+                        cur_fs: pm.CrashableFS, cur_acked: dict[int, str]
+                    ) -> None:
+                        for v in cur_fs.crash_variants():
+                            pm.assert_snapshot_store_invariants(
+                                v,
+                                acked_versions=set(cur_acked.keys()),
+                                acked_attempts=dict(cur_acked),
+                            )
+
+                    def _record_if_acked(writer: pm.SnapshotCounterWriter) -> None:
+                        if isinstance(writer.outcome, pm.Ack) and writer.outcome.version is not None:
+                            acked[writer.outcome.version] = str(writer.outcome.value)
+
+                    for _ in range(a_prefix):
+                        if not wa.done:
+                            wa.step()
+                            _record_if_acked(wa)
+                            _check_all_variants(fs_i, acked)
+                            prefixes_checked += 1
+                    for _ in range(b_prefix):
+                        if not wb.done:
+                            wb.step()
+                            _record_if_acked(wb)
+                            _check_all_variants(fs_i, acked)
+                            prefixes_checked += 1
+
+                    order = (wa, wb) if finish_order == "AB" else (wb, wa)
+                    for w in order:
+                        while not w.done:
+                            w.step()
+                            _record_if_acked(w)
+                            _check_all_variants(fs_i, acked)
+                            prefixes_checked += 1
+
+                    self.assertIsInstance(wa.outcome, pm.Ack)
+                    self.assertIsInstance(wb.outcome, pm.Ack)
+                    self.assertEqual(set(acked.keys()), {2, 3})
+                    for v in fs_i.crash_variants():
+                        h, db = pm.assert_snapshot_store_invariants(
+                            v, acked_versions={2, 3}, acked_attempts=acked
+                        )
+                        self.assertEqual(h, 3)
+                        self.assertEqual(db["counter"], 2)
+        self.assertGreater(prefixes_checked, 500)
+
+    def test_a1_predecessor_sync_dir_failure_aborts_before_link_for_all_child_publishers(self) -> None:
+        # Every child snapshot publisher MUST abort cleanly BEFORE calling link() when
+        # sync_parent_commits_dir fails, leaving ZERO child receipt and preserving inputs!
+        for kind in ("counter", "drainer", "pruner", "cas_blob"):
+            with self.subTest(publisher=kind):
+                fs = pm.CrashableFS(local_locks=False)
+                pm.bootstrap_snapshot_store(
+                    fs, blobs_mode="cas" if kind == "cas_blob" else "none"
+                )
+                target_ver = 2
+                if kind == "counter":
+                    sess: object = pm.SnapshotCounterWriter(fs, "w-pred", delta=1)
+                elif kind == "drainer":
+                    pm.produce_inbox_envelope(fs, "env-pred")
+                    sess = pm.InboxDrainerSession(fs, "d-pred")
+                elif kind == "pruner":
+                    pm.produce_inbox_envelope(fs, "env-prune-pred")
+                    self.assertIsInstance(pm.InboxDrainerSession(fs, "d-setup").run(), pm.Ack)
+                    fs.advance_clock(60_000)
+                    target_ver = 3
+                    sess = pm.InboxPrunerSession(
+                        fs, "p-pred", ["env-prune-pred"], replay_window_ms=60_000
+                    )
+                else:
+                    sess = pm.CasBlobWriterSession(fs, "b-pred", b"blob-pred-payload")
+
+                _step_until(sess, "sync_parent_commits_dir")
+                fs.add_fault(
+                    pm.FaultRule(op="sync_dir", path_contains="/commits", kind="io_error", errno="EIO")
+                )
+                out = getattr(sess, "run")()
+                self.assertIsInstance(out, pm.ErrorOutcome)
+                assert isinstance(out, pm.ErrorOutcome)
+                self.assertEqual(out.error_code, "IO_ERROR")
+                # ZERO child receipt was linked!
+                self.assertFalse(fs.is_file(f"/store/commits/{pm.gen_str(target_ver)}.json"))
+                if kind == "drainer":
+                    # Inbox input MUST remain intact!
+                    self.assertTrue(fs.is_file("/store/inbox/env-pred.json"))
+                # Store remains valid and gap-free across all crash variants.
+                for v in fs.crash_variants():
+                    head, _ = pm.assert_snapshot_store_invariants(v)
+                    self.assertEqual(head, target_ver - 1)
+
+    def test_a1_negative_counterexample_skip_predecessor_sync_dir_reproduces_4_of_16_gap(self) -> None:
+        # Exact Review A counterexample: skipping the predecessor sync_dir(commits/) barrier
+        # yields 4 of 16 crash variants with receipt 3 present and receipt 2 missing!
+        fs = pm.CrashableFS(local_locks=False)
+        pm.bootstrap_snapshot_store(fs, initial_counter=0)
+        bug = pm.SnapshotFaultMode(skip_predecessor_sync_dir=True)
+        w_a = pm.SnapshotCounterWriter(fs, "writer-A", delta=1, bug_mode=bug)
+        w_b = pm.SnapshotCounterWriter(fs, "writer-B", delta=1, bug_mode=bug)
+
+        _step_until(w_a, "sync_commit_dir")
+        _step_until(w_b, "sync_commit_dir")
+
+        variants = fs.crash_variants()
+        self.assertEqual(len(variants), 16)
+        gap_variants = 0
+        for variant in variants:
+            has_2 = variant.is_file("/store/commits/000000000002.json")
+            has_3 = variant.is_file("/store/commits/000000000003.json")
+            if has_3 and not has_2:
+                gap_variants += 1
+                with self.assertRaisesRegex(AssertionError, "Gap-free receipt invariant violated"):
+                    pm.assert_snapshot_store_invariants(variant)
+        self.assertEqual(gap_variants, 4)
+
+    # --- A2: Full receipt chain validation & GC deletion candidate disjointness ---
+
+    def test_a2_gc_rejects_aliased_historical_receipt_and_missing_gap_with_zero_deletions(self) -> None:
+        procs = pm.ProcessTable()
+        p_gc = _make_proc(pid=2001)
+        procs.register(p_gc)
+
+        def _make_store() -> tuple[pm.CrashableFS, str, str, str]:
+            fs = pm.CrashableFS(local_locks=True)
+            pm.bootstrap_snapshot_store(fs, blobs_mode="cas")
+            b2 = b"a2-head-blob"
+            h2 = pm.sha256_hex(b2)
+            self.assertEqual(pm.CasBlobWriterSession(fs, "w2", b2).run(), pm.Ack(version=2, value=h2))
+            snap1 = fs.read_json("/store/commits/000000000001.json")["snapshot"]
+            snap2 = fs.read_json("/store/commits/000000000002.json")["snapshot"]
+            return fs, snap1, snap2, h2
+
+        # 1. Exact Review A counterexample: change ONLY receipt 1's snapshot to gen-2's filename!
+        fs1, snap1, snap2, h2 = _make_store()
+        m1 = fs1.read_json("/store/commits/000000000001.json")
+        m1["snapshot"] = snap2
+        fs1.write_json("/store/commits/000000000001.json", m1, excl=False)
+        fs1.sync_file("/store/commits/000000000001.json")
+
+        out1 = pm.run_quiescent_gc(fs1, procs, p_gc, dry_run=False, quiescent=True, retain=1)
+        self.assertIsInstance(out1, pm.ErrorOutcome)
+        assert isinstance(out1, pm.ErrorOutcome)
+        self.assertEqual(out1.error_code, "CORRUPT_STORE")
+        # ZERO deletions: HEAD snapshot, gen-1 snapshot, and blob MUST all remain intact!
+        self.assertTrue(fs1.is_file(f"/store/snapshots/{snap2}"))
+        self.assertTrue(fs1.is_file(f"/store/snapshots/{snap1}"))
+        self.assertTrue(fs1.is_file(f"/store/blobs/cas/{h2[:2]}/{h2}"))
+
+        # 2. Even if receipt 2's parent_snapshot is ALSO mutated to match the alias,
+        #    exact derived filename binding + disjointness STILL aborts with CORRUPT_STORE!
+        fs2, snap1_2, snap2_2, h2_2 = _make_store()
+        m1_2 = fs2.read_json("/store/commits/000000000001.json")
+        m2_2 = fs2.read_json("/store/commits/000000000002.json")
+        m1_2["snapshot"] = snap2_2
+        m2_2["parent_snapshot"] = snap2_2
+        fs2.write_json("/store/commits/000000000001.json", m1_2, excl=False)
+        fs2.write_json("/store/commits/000000000002.json", m2_2, excl=False)
+        fs2.sync_file("/store/commits/000000000001.json")
+        fs2.sync_file("/store/commits/000000000002.json")
+
+        out2 = pm.run_quiescent_gc(fs2, procs, p_gc, dry_run=False, quiescent=True, retain=1)
+        self.assertIsInstance(out2, pm.ErrorOutcome)
+        assert isinstance(out2, pm.ErrorOutcome)
+        self.assertEqual(out2.error_code, "CORRUPT_STORE")
+        self.assertTrue(fs2.is_file(f"/store/snapshots/{snap2_2}"))
+        self.assertTrue(fs2.is_file(f"/store/snapshots/{snap1_2}"))
+        self.assertTrue(fs2.is_file(f"/store/blobs/cas/{h2_2[:2]}/{h2_2}"))
+
+        # 3. Missing receipt gap at gen 2 in a 3-gen store -> CORRUPT_STORE, ZERO deletions!
+        fs3, snap1_3, snap2_3, h2_3 = _make_store()
+        _, snap3_3 = _commit_custom_snapshot(fs3, actor="g3", blob_pointers=[])
+        fs3.unlink("/store/commits/000000000002.json")
+        fs3.sync_dir("/store/commits")
+
+        out3 = pm.run_quiescent_gc(fs3, procs, p_gc, dry_run=False, quiescent=True, retain=1)
+        self.assertIsInstance(out3, pm.ErrorOutcome)
+        assert isinstance(out3, pm.ErrorOutcome)
+        self.assertEqual(out3.error_code, "CORRUPT_STORE")
+        self.assertTrue(fs3.is_file(f"/store/snapshots/{snap1_3}"))
+        self.assertTrue(fs3.is_file(f"/store/snapshots/{snap2_3}"))
+        self.assertTrue(fs3.is_file(f"/store/snapshots/{snap3_3}"))
+        self.assertTrue(fs3.is_file(f"/store/blobs/cas/{h2_3[:2]}/{h2_3}"))
+
+        # 4. Malformed historical receipt (missing required fields) -> CORRUPT_STORE, ZERO deletions!
+        fs4, snap1_4, snap2_4, h2_4 = _make_store()
+        fs4.write_json("/store/commits/000000000001.json", {"version": 1, "snapshot": snap1_4}, excl=False)
+        fs4.sync_file("/store/commits/000000000001.json")
+        out4 = pm.run_quiescent_gc(fs4, procs, p_gc, dry_run=False, quiescent=True, retain=1)
+        self.assertIsInstance(out4, pm.ErrorOutcome)
+        assert isinstance(out4, pm.ErrorOutcome)
+        self.assertEqual(out4.error_code, "CORRUPT_STORE")
+        self.assertTrue(fs4.is_file(f"/store/snapshots/{snap1_4}"))
+        self.assertTrue(fs4.is_file(f"/store/snapshots/{snap2_4}"))
+
+    # --- A3: One shared steppable ReceiptPublisher across ALL five publishers ---
+
+    def test_a3_shared_receipt_publisher_protocol_across_all_five_publishers(self) -> None:
+        """Exercise own-win, foreign-win, malformed, attempt/snapshot mismatch (both directions),
+        unreadable dest, lost link reply, and post-link sync_dir EIO for ALL 5 publishers."""
+
+        def _prepare(kind: str, *, retryable: bool = False) -> dict[str, object]:
+            fs = pm.CrashableFS(local_locks=False)
+            procs = pm.ProcessTable()
+            p = _make_proc(pid=3001)
+            procs.register(p)
+            blobs_mode = "cas" if kind == "cas_blob" else "none"
+            if kind == "gen1_init":
+                opts = pm.StoreOptions(engine="snapshot", blobs_mode="none", schema_version=1)
+                sess: object = pm.InitSession(
+                    fs,
+                    procs,
+                    p,
+                    "init-a3",
+                    opts,
+                    mode="init",
+                    generated_store_id="sid-a3",
+                    generated_attempt_id="att-init-a3",
+                )
+                target_version = 1
+                store_id = "sid-a3"
+                parent_snap: str | None = None
+                extra_inputs: list[str] = ["/store/init.intent.json"]
+            else:
+                pm.bootstrap_snapshot_store(fs, store_id="sid-a3", blobs_mode=blobs_mode)
+                store_id = "sid-a3"
+                if kind == "counter":
+                    sess = pm.SnapshotCounterWriter(
+                        fs, "w-a3", delta=1, retryable=retryable
+                    )
+                    target_version = 2
+                    parent_snap = "000000000001-init.sqlite"
+                    extra_inputs = []
+                elif kind == "drainer":
+                    pm.produce_inbox_envelope(fs, "env-a3")
+                    sess = pm.InboxDrainerSession(fs, "d-a3", retryable=retryable)
+                    target_version = 2
+                    parent_snap = "000000000001-init.sqlite"
+                    extra_inputs = ["/store/inbox/env-a3.json"]
+                elif kind == "pruner":
+                    pm.produce_inbox_envelope(fs, "env-a3-prune")
+                    self.assertIsInstance(pm.InboxDrainerSession(fs, "d-pre").run(), pm.Ack)
+                    fs.advance_clock(60_000)
+                    parent_snap = fs.read_json("/store/commits/000000000002.json")["snapshot"]
+                    sess = pm.InboxPrunerSession(
+                        fs,
+                        "p-a3",
+                        ["env-a3-prune"],
+                        replay_window_ms=60_000,
+                        retryable=retryable,
+                    )
+                    target_version = 3
+                    extra_inputs = []
+                else:
+                    assert kind == "cas_blob"
+                    sess = pm.CasBlobWriterSession(
+                        fs, "b-a3", b"a3-cas-payload", retryable=retryable
+                    )
+                    target_version = 2
+                    parent_snap = "000000000001-init.sqlite"
+                    extra_inputs = [sess.tmp_blob]
+
+            _step_until(sess, "link_commit")
+            pub = getattr(sess, "_publisher")
+            assert isinstance(pub, pm.ReceiptPublisher)
+            return {
+                "fs": fs,
+                "sess": sess,
+                "pub": pub,
+                "target_version": target_version,
+                "store_id": store_id,
+                "parent_snap": parent_snap,
+                "dest": pub.dest_path,
+                "att": pub.attempt_id,
+                "snap_path": pub.snap_path,
+                "tmp_manifest": pub.tmp_manifest_path,
+                "extra_inputs": extra_inputs,
+            }
+
+        def _valid_foreign_receipt(
+            fs: pm.CrashableFS,
+            *,
+            target_version: int,
+            store_id: str,
+            parent_snap: str | None,
+            foreign_att: str = "foreign-win-1",
+        ) -> tuple[dict[str, object], str]:
+            foreign_snap = f"{pm.gen_str(target_version)}-{foreign_att}.sqlite"
+            payload = pm.encode_db(
+                pm.make_db_payload(
+                    store_id=store_id,
+                    engine="snapshot",
+                    blobs_mode="none",
+                    schema_version=1,
+                    counter=99,
+                )
+            )
+            fs.write_file(f"/store/snapshots/{foreign_snap}", payload, excl=True, actor="foreign")
+            fs.sync_file(f"/store/snapshots/{foreign_snap}", actor="foreign")
+            fs.sync_dir("/store/snapshots", actor="foreign")
+            return (
+                {
+                    "version": target_version,
+                    "attempt_id": foreign_att,
+                    "snapshot": foreign_snap,
+                    "parent_snapshot": parent_snap,
+                    "store_id": store_id,
+                    "schema_version": 1,
+                    "sha256": pm.sha256_hex(payload),
+                    "bytes": len(payload),
+                    "created_at": "2026-12-20T00:00:00.000Z",
+                    "writer_id": "foreign",
+                },
+                f"/store/snapshots/{foreign_snap}",
+            )
+
+        for kind in ("gen1_init", "counter", "drainer", "pruner", "cas_blob"):
+            # Case A: Own-win (normal path).
+            with self.subTest(publisher=kind, case="own_win"):
+                ctx = _prepare(kind)
+                out = getattr(ctx["sess"], "run")()
+                self.assertIsInstance(out, pm.Ack)
+                fs = ctx["fs"]
+                assert isinstance(fs, pm.CrashableFS)
+                self.assertTrue(fs.is_file(str(ctx["dest"])))
+                self.assertTrue(fs.is_file(str(ctx["snap_path"])))
+                self.assertFalse(fs.is_file(str(ctx["tmp_manifest"])))
+
+            # Case B: Foreign-win (schema-valid distinct attempt_id + distinct derived snapshot).
+            with self.subTest(publisher=kind, case="foreign_win"):
+                ctx = _prepare(kind, retryable=False)
+                fs = ctx["fs"]
+                assert isinstance(fs, pm.CrashableFS)
+                fdoc, fsnap_path = _valid_foreign_receipt(
+                    fs,
+                    target_version=int(ctx["target_version"]),  # type: ignore[arg-type]
+                    store_id=str(ctx["store_id"]),
+                    parent_snap=ctx["parent_snap"],  # type: ignore[arg-type]
+                )
+                fs.write_json(str(ctx["dest"]), fdoc, excl=True, actor="foreign")
+                fs.sync_file(str(ctx["dest"]), actor="foreign")
+                fs.sync_dir("/store/commits", actor="foreign")
+
+                out = getattr(ctx["sess"], "run")()
+                if kind == "gen1_init":
+                    self.assertIsInstance(out, pm.ErrorOutcome)
+                    assert isinstance(out, pm.ErrorOutcome)
+                    self.assertEqual(out.error_code, "STORE_ALREADY_EXISTS")
+                else:
+                    self.assertIsInstance(out, pm.Conflict)
+                    assert isinstance(out, pm.Conflict)
+                    self.assertEqual(out.error_code, "WRITE_CONFLICT")
+                # Own loser staging files cleaned; foreign winner intact; inbox preserved!
+                self.assertFalse(fs.is_file(str(ctx["tmp_manifest"])))
+                self.assertFalse(fs.is_file(str(ctx["snap_path"])))
+                self.assertTrue(fs.is_file(str(ctx["dest"])))
+                self.assertTrue(fs.is_file(fsnap_path))
+                if kind == "drainer":
+                    self.assertTrue(fs.is_file("/store/inbox/env-a3.json"))
+
+            # Case C: Malformed destination `{"attempt_id": "foreign"}` (even with retryable=True!).
+            with self.subTest(publisher=kind, case="malformed_dest"):
+                ctx = _prepare(kind, retryable=True)
+                fs = ctx["fs"]
+                assert isinstance(fs, pm.CrashableFS)
+                fs.write_json(str(ctx["dest"]), {"attempt_id": "foreign"}, excl=True, actor="corrupt")
+                fs.sync_file(str(ctx["dest"]), actor="corrupt")
+                fs.sync_dir("/store/commits", actor="corrupt")
+
+                out = getattr(ctx["sess"], "run")()
+                self.assertIsInstance(out, pm.OutcomeUnknown)
+                assert isinstance(out, pm.OutcomeUnknown)
+                self.assertEqual(out.attempt_id, str(ctx["att"]))
+                self.assertEqual(out.target_version, int(ctx["target_version"]))  # type: ignore[arg-type]
+                # ALL artifacts & caller inputs MUST be preserved (no loser cleanup, no replay)!
+                self.assertTrue(fs.is_file(str(ctx["tmp_manifest"])))
+                self.assertTrue(fs.is_file(str(ctx["snap_path"])))
+                for p in ctx["extra_inputs"]:  # type: ignore[union-attr]
+                    self.assertTrue(fs.is_file(str(p)))
+                if kind == "counter":
+                    self.assertEqual(getattr(ctx["sess"], "callbacks_invoked"), 1)
+
+            # Case D: Inconsistent attempt_id / snapshot mismatch (BOTH directions!).
+            for direction in ("foreign_att_own_snap", "own_att_foreign_snap"):
+                with self.subTest(publisher=kind, case=f"mismatch_{direction}"):
+                    ctx = _prepare(kind, retryable=True)
+                    fs = ctx["fs"]
+                    assert isinstance(fs, pm.CrashableFS)
+                    fdoc, _ = _valid_foreign_receipt(
+                        fs,
+                        target_version=int(ctx["target_version"]),  # type: ignore[arg-type]
+                        store_id=str(ctx["store_id"]),
+                        parent_snap=ctx["parent_snap"],  # type: ignore[arg-type]
+                    )
+                    if direction == "foreign_att_own_snap":
+                        fdoc["snapshot"] = f"{pm.gen_str(int(ctx['target_version']))}-{ctx['att']}.sqlite"  # type: ignore[arg-type]
+                    else:
+                        fdoc["attempt_id"] = str(ctx["att"])
+                    fs.write_json(str(ctx["dest"]), fdoc, excl=True, actor="corrupt")
+                    fs.sync_file(str(ctx["dest"]), actor="corrupt")
+                    fs.sync_dir("/store/commits", actor="corrupt")
+
+                    out = getattr(ctx["sess"], "run")()
+                    self.assertIsInstance(out, pm.OutcomeUnknown)
+                    assert isinstance(out, pm.OutcomeUnknown)
+                    self.assertEqual(out.attempt_id, str(ctx["att"]))
+                    self.assertEqual(out.target_version, int(ctx["target_version"]))  # type: ignore[arg-type]
+                    self.assertTrue(fs.is_file(str(ctx["tmp_manifest"])))
+                    self.assertTrue(fs.is_file(str(ctx["snap_path"])))
+                    for p in ctx["extra_inputs"]:  # type: ignore[union-attr]
+                        self.assertTrue(fs.is_file(str(p)))
+
+            # Case E: Unreadable destination during reconciliation.
+            with self.subTest(publisher=kind, case="unreadable_dest"):
+                ctx = _prepare(kind, retryable=True)
+                fs = ctx["fs"]
+                assert isinstance(fs, pm.CrashableFS)
+                fdoc, _ = _valid_foreign_receipt(
+                    fs,
+                    target_version=int(ctx["target_version"]),  # type: ignore[arg-type]
+                    store_id=str(ctx["store_id"]),
+                    parent_snap=ctx["parent_snap"],  # type: ignore[arg-type]
+                )
+                fs.write_json(str(ctx["dest"]), fdoc, excl=True, actor="foreign")
+                fs.sync_file(str(ctx["dest"]), actor="foreign")
+                fs.sync_dir("/store/commits", actor="foreign")
+                fs.add_fault(
+                    pm.FaultRule(
+                        op="read_file",
+                        path_contains=f"commits/{pm.gen_str(int(ctx['target_version']))}.json",  # type: ignore[arg-type]
+                        kind="io_error",
+                        errno="EIO",
+                        remaining=1,
+                    )
+                )
+
+                out = getattr(ctx["sess"], "run")()
+                self.assertIsInstance(out, pm.OutcomeUnknown)
+                assert isinstance(out, pm.OutcomeUnknown)
+                self.assertEqual(out.attempt_id, str(ctx["att"]))
+                self.assertEqual(out.target_version, int(ctx["target_version"]))  # type: ignore[arg-type]
+                self.assertTrue(fs.is_file(str(ctx["tmp_manifest"])))
+                self.assertTrue(fs.is_file(str(ctx["snap_path"])))
+                for p in ctx["extra_inputs"]:  # type: ignore[union-attr]
+                    self.assertTrue(fs.is_file(str(p)))
+
+            # Case F: Lost link reply (both lost_reply_eexist and lost_reply_io -> own-win Ack;
+            #         plus ambiguous io_error without dest creation -> OutcomeUnknown!).
+            for fault_kind in ("lost_reply_eexist", "lost_reply_io", "io_error"):
+                with self.subTest(publisher=kind, case=f"link_{fault_kind}"):
+                    ctx = _prepare(kind, retryable=True)
+                    fs = ctx["fs"]
+                    assert isinstance(fs, pm.CrashableFS)
+                    fs.add_fault(
+                        pm.FaultRule(
+                            op="link",
+                            path_contains=f"commits/{pm.gen_str(int(ctx['target_version']))}.json",  # type: ignore[arg-type]
+                            kind=fault_kind,  # type: ignore[arg-type]
+                            errno="ETIMEDOUT",
+                            remaining=1,
+                        )
+                    )
+                    out = getattr(ctx["sess"], "run")()
+                    if fault_kind == "io_error":
+                        self.assertIsInstance(out, pm.OutcomeUnknown)
+                        assert isinstance(out, pm.OutcomeUnknown)
+                        self.assertEqual(out.attempt_id, str(ctx["att"]))
+                        self.assertEqual(out.target_version, int(ctx["target_version"]))  # type: ignore[arg-type]
+                        self.assertTrue(fs.is_file(str(ctx["tmp_manifest"])))
+                        self.assertTrue(fs.is_file(str(ctx["snap_path"])))
+                        for p in ctx["extra_inputs"]:  # type: ignore[union-attr]
+                            self.assertTrue(fs.is_file(str(p)))
+                    else:
+                        self.assertIsInstance(out, pm.Ack)
+                        self.assertTrue(fs.is_file(str(ctx["dest"])))
+                        self.assertTrue(fs.is_file(str(ctx["snap_path"])))
+                        self.assertFalse(fs.is_file(str(ctx["tmp_manifest"])))
+
+            # Case G: Post-link sync_dir(commits/) EIO -> OutcomeUnknown, NEVER raw IoError,
+            #         preserving receipt + snapshot + tmp manifest + caller inputs!
+            with self.subTest(publisher=kind, case="post_link_sync_dir_eio"):
+                ctx = _prepare(kind, retryable=True)
+                fs = ctx["fs"]
+                assert isinstance(fs, pm.CrashableFS)
+                _step_until(ctx["sess"], "sync_commit_dir")
+                fs.add_fault(
+                    pm.FaultRule(op="sync_dir", path_contains="/commits", kind="io_error", errno="EIO")
+                )
+                out = getattr(ctx["sess"], "run")()
+                self.assertIsInstance(out, pm.OutcomeUnknown)
+                assert isinstance(out, pm.OutcomeUnknown)
+                self.assertEqual(out.attempt_id, str(ctx["att"]))
+                self.assertEqual(out.target_version, int(ctx["target_version"]))  # type: ignore[arg-type]
+                self.assertTrue(fs.is_file(str(ctx["dest"])))
+                self.assertTrue(fs.is_file(str(ctx["tmp_manifest"])))
+                self.assertTrue(fs.is_file(str(ctx["snap_path"])))
+                for p in ctx["extra_inputs"]:  # type: ignore[union-attr]
+                    self.assertTrue(fs.is_file(str(p)))
+
+    # --- A4: Schema version ceiling enforced on adoption (WAL & snapshot, pre-lock & post-lock) ---
+
+    def test_a4_schema_version_ceiling_enforced_on_adoption_wal_and_snapshot(self) -> None:
+        for engine in ("wal", "snapshot"):
+            # 1. Fast-path pre-lock adoption checks (lower, equal, higher, absent ceilings).
+            with self.subTest(engine=engine, path="pre_lock"):
+                fs = pm.CrashableFS(local_locks=True)
+                procs = pm.ProcessTable()
+                p1, p2 = _make_proc(pid=4001), _make_proc(pid=4002)
+                procs.register(p1)
+                procs.register(p2)
+
+                init_opts = pm.StoreOptions(
+                    engine=engine, durability="authoritative", blobs_mode="none", schema_version=2
+                )
+                self.assertIsInstance(
+                    pm.InitSession(fs, procs, p1, "creator", init_opts, mode="init").run(),
+                    pm.Ack,
+                )
+                before_key = fs._live.canonical_key()
+
+                # Lower ceiling (1 < 2) -> NEWER_SCHEMA with ZERO disk changes!
+                low_opts = pm.StoreOptions(
+                    engine=engine, durability="authoritative", blobs_mode="none", schema_version=1
+                )
+                out_low = pm.InitSession(fs, procs, p2, "low", low_opts, mode="open_or_create").run()
+                self.assertIsInstance(out_low, pm.ErrorOutcome)
+                assert isinstance(out_low, pm.ErrorOutcome)
+                self.assertEqual(out_low.error_code, "NEWER_SCHEMA")
+                self.assertEqual(out_low.error_type, "NewerSchemaError")
+                self.assertEqual(fs._live.canonical_key(), before_key)
+
+                # Equal (2), higher (3), and absent (None) ceilings -> Ack(adopted=True), no schema upgrade!
+                for ceiling in (2, 3, None):
+                    opts = pm.StoreOptions(
+                        engine=engine,
+                        durability="authoritative",
+                        blobs_mode="none",
+                        schema_version=ceiling,
+                    )
+                    out = pm.InitSession(fs, procs, p2, f"adopt-{ceiling}", opts, mode="open_or_create").run()
+                    self.assertIsInstance(out, pm.Ack)
+                    assert isinstance(out, pm.Ack)
+                    self.assertTrue(out.value["adopted"])
+                    # Normal open NEVER upgrades caller user_version.
+                    if engine == "wal":
+                        self.assertEqual(pm.decode_db(fs.read_file("/store/data.sqlite"))["user_version"], 2)
+                    else:
+                        _, db = pm.verify_snapshot_entry(fs, "/store", 1)
+                        self.assertEqual(db["user_version"], 2)
+
+            # 2. Post-lock recheck adoption checks (s2 passes pre_check before s1 finishes!).
+            for ceiling, expect_newer in ((1, True), (2, False), (3, False), (None, False)):
+                with self.subTest(engine=engine, path="post_lock", ceiling=ceiling):
+                    fs = pm.CrashableFS(local_locks=True)
+                    procs = pm.ProcessTable()
+                    p1, p2 = _make_proc(pid=4101), _make_proc(pid=4102)
+                    procs.register(p1)
+                    procs.register(p2)
+
+                    opts_s1 = pm.StoreOptions(
+                        engine=engine, durability="authoritative", blobs_mode="none", schema_version=2
+                    )
+                    opts_s2 = pm.StoreOptions(
+                        engine=engine,
+                        durability="authoritative",
+                        blobs_mode="none",
+                        schema_version=ceiling,
+                    )
+                    s1 = pm.InitSession(
+                        fs, procs, p1, "s1", opts_s1, mode="open_or_create", generated_store_id="sid-a4"
+                    )
+                    s2 = pm.InitSession(fs, procs, p2, "s2", opts_s2, mode="open_or_create")
+
+                    _step_until(s1, "prepare_baseline")
+                    # s2 misses fsqlite.json in pre_check and contends on init.lock.
+                    s2.step()  # pre_check -> acquire_lock
+                    s2.step()  # lock stage
+                    s2.step()  # lock publish_rename -> ENOTEMPTY
+                    # s1 finishes publishing fsqlite.json (schema_version=2) and releases init.lock!
+                    self.assertIsInstance(s1.run(), pm.Ack)
+                    before_store_entries = tuple(
+                        e for e in fs._live.canonical_key() if not e[0].startswith("/store/locks/.tmp-init-s2")
+                    )
+
+                    # s2 now acquires init.lock and enters post_lock_intent recheck!
+                    out2 = s2.run()
+                    if expect_newer:
+                        self.assertIsInstance(out2, pm.ErrorOutcome)
+                        assert isinstance(out2, pm.ErrorOutcome)
+                        self.assertEqual(out2.error_code, "NEWER_SCHEMA")
+                        self.assertEqual(out2.error_type, "NewerSchemaError")
+                        # Lock released cleanly; zero store data modified!
+                        self.assertIsNone(pm.current_lock_owner_token(fs, lock_name="init"))
+                        self.assertEqual(fs.listdir("/store/locks"), [])
+                        self.assertEqual(fs._live.canonical_key(), before_store_entries)
+                    else:
+                        self.assertIsInstance(out2, pm.Ack)
+                        assert isinstance(out2, pm.Ack)
+                        self.assertTrue(out2.value["adopted"])
+                        self.assertEqual(out2.value["store_id"], "sid-a4")
+
+    # --- A5: Retain fresh inbox IDs through explicit bounded replay window ---
+
+    def test_a5_inbox_applied_retention_default_unbounded_and_bounded_replay_window(self) -> None:
+        fs = pm.CrashableFS(local_locks=False, clock_ms=1_000_000)
+        pm.bootstrap_snapshot_store(fs)
+        pm.produce_inbox_envelope(fs, "env-e")
+
+        # Drain at t=1_000_000 -> records applied_at_ms=1_000_000.
+        self.assertIsInstance(pm.InboxDrainerSession(fs, "d1").run(), pm.Ack)
+        _, db = pm.assert_snapshot_store_invariants(fs)
+        self.assertEqual(db["applied_events"], ["env-e"])
+        self.assertEqual(db["fsqlite_inbox_applied"], {"env-e": 1_000_000})
+
+        # 1. Default retention is UNBOUNDED (replay_window_ms=None): even after advancing time,
+        #    default pruner prunes NOTHING and replaying env-e deduplicates!
+        out_default = pm.InboxPrunerSession(fs, "p-default", ["env-e"]).run()
+        self.assertEqual(out_default, pm.Ack(value={"pruned": []}))
+        pm.produce_inbox_envelope(fs, "env-e")
+        self.assertIsInstance(pm.InboxDrainerSession(fs, "d-replay-default").run(), pm.Ack)
+        _, db_after_default = pm.assert_snapshot_store_invariants(fs)
+        self.assertEqual(db_after_default["applied_events"], ["env-e"])
+
+        # 2. Explicit replay_window_ms=60_000: BEFORE boundary (elapsed = 59_999 ms) -> MUST NOT prune!
+        fs.advance_clock(59_999)
+        out_early = pm.InboxPrunerSession(
+            fs, "p-early", ["env-e"], replay_window_ms=60_000
+        ).run()
+        self.assertEqual(out_early, pm.Ack(value={"pruned": []}))
+        _, db_early = pm.assert_snapshot_store_invariants(fs)
+        self.assertIn("env-e", db_early["fsqlite_inbox_applied"])
+
+        # Replaying env-e before window expiry MUST deduplicate (applied ONCE!).
+        pm.produce_inbox_envelope(fs, "env-e")
+        self.assertIsInstance(pm.InboxDrainerSession(fs, "d-replay-early").run(), pm.Ack)
+        _, db_dedup = pm.assert_snapshot_store_invariants(fs)
+        self.assertEqual(db_dedup["applied_events"], ["env-e"])
+
+        # 3. Still present in inbox/ even AT boundary -> MUST NOT prune while file exists!
+        fs.advance_clock(1)  # now_ms - applied_at_ms == 60_000 (AT boundary!)
+        pm.produce_inbox_envelope(fs, "env-e")
+        out_present = pm.InboxPrunerSession(
+            fs, "p-present", ["env-e"], replay_window_ms=60_000
+        ).run()
+        self.assertEqual(out_present, pm.Ack(value={"pruned": []}))
+        # Drain (fast-path) to remove inbox/env-e.json cleanly.
+        self.assertIsInstance(pm.InboxDrainerSession(fs, "d-clean").run(), pm.Ack)
+
+        # 4. AT boundary (elapsed == 60_000) with durable inbox absence -> legal pruning succeeds!
+        out_at = pm.InboxPrunerSession(
+            fs, "p-at", ["env-e"], replay_window_ms=60_000
+        ).run()
+        self.assertIsInstance(out_at, pm.Ack)
+        assert isinstance(out_at, pm.Ack)
+        self.assertEqual(out_at.value["pruned"], ["env-e"])
+        _, db_pruned = pm.assert_snapshot_store_invariants(fs)
+        self.assertEqual(db_pruned["applied_events"], ["env-e"])
+        self.assertEqual(db_pruned["fsqlite_inbox_applied"], {})
+
+        # Negative replay_window_ms rejected cleanly.
+        out_neg = pm.InboxPrunerSession(
+            fs, "p-neg", ["env-e"], replay_window_ms=-1
+        ).run()
+        self.assertIsInstance(out_neg, pm.ErrorOutcome)
+        assert isinstance(out_neg, pm.ErrorOutcome)
+        self.assertEqual(out_neg.error_code, "INVALID_ARGUMENT")
+
+    # --- A6: Validate fsqlite_blob_refs target tables/columns across ALL protected DBs ---
+
+    def test_a6_gc_validates_blob_refs_targets_in_head_and_older_protected_snapshots(self) -> None:
+        procs = pm.ProcessTable()
+        p_gc = _make_proc(pid=6001)
+        procs.register(p_gc)
+
+        b_old, b_head, b_dead = b"a6-old-only", b"a6-head-live", b"a6-unreferenced"
+        h_old = pm.sha256_hex(b_old)
+        h_head = pm.sha256_hex(b_head)
+        h_dead = pm.sha256_hex(b_dead)
+
+        def _seed_store() -> pm.CrashableFS:
+            fs = pm.CrashableFS(local_locks=True)
+            pm.bootstrap_snapshot_store(fs, blobs_mode="cas")
+            for b in (b_old, b_head, b_dead):
+                h = pm.sha256_hex(b)
+                sdir = f"/store/blobs/cas/{h[:2]}"
+                fs.ensure_dir(sdir)
+                fs.write_file(f"{sdir}/{h}", b, excl=True)
+                fs.sync_file(f"{sdir}/{h}")
+                fs.sync_dir(sdir)
+            return fs
+
+        # 1. Invalid target table/column `[["missing", "bogus"]]` in HEAD -> CORRUPT_STORE, ZERO deletions!
+        fs_bad_head = _seed_store()
+        _commit_custom_snapshot(
+            fs_bad_head,
+            actor="g2",
+            blob_pointers=[h_old],
+            blob_refs={"registry_version": 1, "columns": [["missing", "bogus"]]},
+        )
+        out_bh = pm.run_quiescent_gc(fs_bad_head, procs, p_gc, dry_run=False, quiescent=True, retain=1)
+        self.assertIsInstance(out_bh, pm.ErrorOutcome)
+        assert isinstance(out_bh, pm.ErrorOutcome)
+        self.assertEqual(out_bh.error_code, "CORRUPT_STORE")
+        self.assertTrue(fs_bad_head.is_file("/store/snapshots/000000000001-init.sqlite"))
+        self.assertTrue(fs_bad_head.is_file(f"/store/blobs/cas/{h_dead[:2]}/{h_dead}"))
+
+        # 2. Existing table but missing column in HEAD -> CORRUPT_STORE, ZERO deletions!
+        fs_bad_col = _seed_store()
+        _commit_custom_snapshot(
+            fs_bad_col,
+            actor="g2",
+            blob_pointers=[h_old],
+            blob_refs={"registry_version": 1, "columns": [["docs", "no_such_col"]]},
+        )
+        out_bc = pm.run_quiescent_gc(fs_bad_col, procs, p_gc, dry_run=False, quiescent=True, retain=1)
+        self.assertIsInstance(out_bc, pm.ErrorOutcome)
+        assert isinstance(out_bc, pm.ErrorOutcome)
+        self.assertEqual(out_bc.error_code, "CORRUPT_STORE")
+        self.assertTrue(fs_bad_col.is_file("/store/snapshots/000000000001-init.sqlite"))
+        self.assertTrue(fs_bad_col.is_file(f"/store/blobs/cas/{h_dead[:2]}/{h_dead}"))
+
+        # 3. Invalid target table/column in an OLDER protected snapshot (gen 2 invalid, HEAD=3 valid, retain=2)
+        #    -> CORRUPT_STORE, ZERO deletions!
+        fs_bad_old = _seed_store()
+        _commit_custom_snapshot(
+            fs_bad_old,
+            actor="g2-bad",
+            blob_pointers=[h_old],
+            blob_refs={"registry_version": 1, "columns": [["missing", "bogus"]]},
+        )
+        _commit_custom_snapshot(
+            fs_bad_old,
+            actor="g3-valid",
+            blob_pointers=[h_head],
+            blob_refs={"registry_version": 1, "columns": [["docs", "blob_sha256"]]},
+        )
+        out_bo = pm.run_quiescent_gc(fs_bad_old, procs, p_gc, dry_run=False, quiescent=True, retain=2)
+        self.assertIsInstance(out_bo, pm.ErrorOutcome)
+        assert isinstance(out_bo, pm.ErrorOutcome)
+        self.assertEqual(out_bo.error_code, "CORRUPT_STORE")
+        self.assertTrue(fs_bad_old.is_file("/store/snapshots/000000000001-init.sqlite"))
+        self.assertTrue(fs_bad_old.is_file(f"/store/blobs/cas/{h_dead[:2]}/{h_dead}"))
+
+        # 4. Valid targets across ALL protected snapshots: blob referenced ONLY in older protected
+        #    snapshot's modeled table cell (plus nullable NULL row) MUST be preserved while h_dead is swept!
+        fs_ok = _seed_store()
+        _commit_custom_snapshot(
+            fs_ok,
+            actor="g2-old-ref",
+            tables={
+                "docs": {
+                    "columns": ["id", "blob_sha256"],
+                    "rows": [{"id": 1, "blob_sha256": h_old}, {"id": 2, "blob_sha256": None}],
+                }
+            },
+            blob_refs={"registry_version": 1, "columns": [["docs", "blob_sha256"]]},
+        )
+        _commit_custom_snapshot(
+            fs_ok,
+            actor="g3-head-ref",
+            tables={
+                "docs": {
+                    "columns": ["id", "blob_sha256"],
+                    "rows": [{"id": 1, "blob_sha256": h_head}],
+                }
+            },
+            blob_refs={"registry_version": 1, "columns": [["docs", "blob_sha256"]]},
+        )
+        out_ok = pm.run_quiescent_gc(fs_ok, procs, p_gc, dry_run=False, quiescent=True, retain=2)
+        self.assertIsInstance(out_ok, pm.Ack)
+        assert isinstance(out_ok, pm.Ack)
+        self.assertEqual(out_ok.value["reclaimed_blobs"], [h_dead])
+        # Older-only blob h_old AND HEAD blob h_head are BOTH preserved!
+        self.assertTrue(fs_ok.is_file(f"/store/blobs/cas/{h_old[:2]}/{h_old}"))
+        self.assertTrue(fs_ok.is_file(f"/store/blobs/cas/{h_head[:2]}/{h_head}"))
+        self.assertFalse(fs_ok.is_file(f"/store/blobs/cas/{h_dead[:2]}/{h_dead}"))
+        pm.assert_cas_pointers_durable_across_crashes(
+            fs_ok, expected_blobs={h_old: b_old, h_head: b_head}, allow_reclaimed_historical=True
+        )
+
+    # --- A7: Final-name orphan recovery & independent stale directory views ---
+
+    def test_a7_orphan_snapshot_and_abandoned_tmp_recovery_and_stale_listdir_discovery(self) -> None:
+        fs = pm.CrashableFS(local_locks=True)
+        pm.bootstrap_snapshot_store(fs, blobs_mode="none")
+        procs = pm.ProcessTable()
+        p_gc = _make_proc(pid=7001)
+        procs.register(p_gc)
+
+        # 1. Crash writer right before link_commit -> leaves durable gen-2 final-name orphan
+        #    AND commits/.tmp-* file, plus abandoned locks/.tmp-* and snapshots/.tmp-*!
+        w_orphan = pm.SnapshotCounterWriter(fs, "orphan-w", delta=1)
+        _step_until(w_orphan, "link_commit")
+        orphan_snap = w_orphan._snap_name
+        orphan_tmp_manifest = w_orphan._tmp_manifest
+        self.assertTrue(fs.is_file(f"/store/snapshots/{orphan_snap}"))
+        self.assertTrue(fs.is_file(orphan_tmp_manifest))
+
+        fs.write_file("/store/snapshots/.tmp-abandoned.sqlite", b"junk", excl=True)
+        fs.sync_file("/store/snapshots/.tmp-abandoned.sqlite")
+        fs.sync_dir("/store/snapshots")
+        abandoned_lock = pm.DirLockSession(fs, procs, _make_proc(pid=7002), token="abandoned-a7")
+        _step_until(abandoned_lock, "publish_rename")
+        fs.sync_dir("/store/locks")
+
+        # Dry-run MUST report final-name orphan, abandoned .tmp-* files, and locks/.tmp-* with ZERO deletions!
+        out_dry = pm.run_quiescent_gc(fs, procs, p_gc, dry_run=True, quiescent=False, retain=2)
+        self.assertIsInstance(out_dry, pm.Ack)
+        assert isinstance(out_dry, pm.Ack)
+        self.assertEqual(out_dry.value["reclaim_orphans"], [orphan_snap])
+        self.assertIn(f"commits/.tmp-{w_orphan._attempt_id}.json", out_dry.value["abandoned_tmp_files"])
+        self.assertIn("snapshots/.tmp-abandoned.sqlite", out_dry.value["abandoned_tmp_files"])
+        self.assertEqual(out_dry.value["abandoned_lock_tmps"], [".tmp-abandoned-a7"])
+        self.assertTrue(fs.is_file(f"/store/snapshots/{orphan_snap}"))
+
+        # Quiescent apply MUST safely remove final-name orphan & abandoned temps while keeping commits/1!
+        out_apply = pm.run_quiescent_gc(fs, procs, p_gc, dry_run=False, quiescent=True, retain=2)
+        self.assertIsInstance(out_apply, pm.Ack)
+        assert isinstance(out_apply, pm.Ack)
+        self.assertEqual(out_apply.value["reclaimed_orphans"], [orphan_snap])
+        self.assertEqual(out_apply.value["cleaned_lock_tmps"], [".tmp-abandoned-a7"])
+        for variant in fs.crash_variants():
+            self.assertFalse(variant.is_file(f"/store/snapshots/{orphan_snap}"))
+            self.assertFalse(variant.is_file(orphan_tmp_manifest))
+            self.assertFalse(variant.is_file("/store/snapshots/.tmp-abandoned.sqlite"))
+            self.assertFalse(variant.is_dir("/store/locks/.tmp-abandoned-a7"))
+            self.assertTrue(variant.is_file("/store/commits/000000000001.json"))
+            head, _ = pm.assert_snapshot_store_invariants(variant)
+            self.assertEqual(head, 1)
+
+        # 2. Independent stale listdir views in CrashableFS exercise BOTH empty-listing
+        #    (commits/000000000001.json probe) AND forward-probe discovery paths!
+        fs2 = pm.CrashableFS(local_locks=False, coherent_mount_profile=True)
+        pm.bootstrap_snapshot_store(fs2, blobs_mode="none")
+        self.assertIsInstance(pm.SnapshotCounterWriter(fs2, "w2").run(), pm.Ack)
+        self.assertIsInstance(pm.SnapshotCounterWriter(fs2, "w3").run(), pm.Ack)
+
+        # Empty stale readdir(commits/) -> direct lookup still sees 000000000001.json and probes to 3!
+        fs2.set_stale_listdir("/store/commits", [])
+        self.assertEqual(fs2.listdir("/store/commits"), [])
+        self.assertTrue(fs2.is_file("/store/commits/000000000001.json"))
+        head_empty, m_empty = pm.resolve_head(fs2, freshness="read_latest")
+        self.assertEqual(head_empty, 3)
+        assert m_empty is not None
+        self.assertEqual(m_empty["version"], 3)
+
+        # Partial stale readdir(commits/) -> forward probe discovers gens 2 and 3!
+        fs2.set_stale_listdir("/store/commits", ["000000000001.json"])
+        self.assertEqual(fs2.listdir("/store/commits"), ["000000000001.json"])
+        head_partial, _ = pm.resolve_head(fs2, freshness="read_latest")
+        self.assertEqual(head_partial, 3)
+
+        # Quiescent GC under stale empty listdir(commits/) STILL finds H=3, protects gen 3,
+        # and preserves all permanent receipts 1..3!
+        fs2.set_stale_listdir("/store/commits", [])
+        out_gc_stale = pm.run_quiescent_gc(fs2, procs, p_gc, dry_run=False, quiescent=True, retain=1)
+        self.assertIsInstance(out_gc_stale, pm.Ack)
+        assert isinstance(out_gc_stale, pm.Ack)
+        self.assertEqual(out_gc_stale.version, 3)
+        fs2.clear_stale_listdir()
+        head_final, _ = pm.assert_snapshot_store_invariants(fs2, allow_reclaimed_historical=True)
+        self.assertEqual(head_final, 3)
+
+    # --- A8: Failed DirLock acquisition cleanup is crash-durable & preserves successor ---
+
+    def test_a8_failed_dirlock_acquisition_cleanup_is_crash_durable_and_preserves_successor(self) -> None:
+        # 1. One-shot post-rename sync_dir(locks/) EIO -> crash IMMEDIATELY after cleanup
+        #    (before any other operation supplies a barrier) MUST NEVER resurrect the failed owner!
+        fs1 = pm.CrashableFS(local_locks=True)
+        procs1 = pm.ProcessTable()
+        p1, p2 = _make_proc(pid=8001), _make_proc(pid=8002)
+        procs1.register(p1)
+        procs1.register(p2)
+
+        l1 = pm.DirLockSession(fs1, procs1, p1, token="tok-fail-sync")
+        _step_until(l1, "sync_locks_dir")
+        fs1.add_fault(pm.FaultRule(op="sync_dir", path_contains="/locks", kind="io_error", errno="EIO"))
+        out1 = l1.run()
+        self.assertIsInstance(out1, pm.ErrorOutcome)
+        self.assertFalse(l1.held)
+        for variant in fs1.crash_variants():
+            self.assertIsNone(pm.current_lock_owner_token(variant))
+            # Live same-boot contender acquires immediately on EVERY post-crash variant!
+            out_next = pm.DirLockSession(variant, procs1, p2, token="tok-next", max_attempts=2).run()
+            self.assertEqual(out_next, pm.Ack(value="tok-next"))
+
+        # 2. Lost rename reply (lost_reply_io) -> crash IMMEDIATELY after cleanup MUST NEVER resurrect!
+        fs2 = pm.CrashableFS(local_locks=True)
+        procs2 = pm.ProcessTable()
+        procs2.register(p1)
+        procs2.register(p2)
+        fs2.add_fault(
+            pm.FaultRule(op="rename", path_contains="gc.lock", kind="lost_reply_io", errno="EIO", remaining=1)
+        )
+        l2 = pm.DirLockSession(fs2, procs2, p1, token="tok-lost-rename")
+        out2 = l2.run()
+        self.assertIsInstance(out2, pm.ErrorOutcome)
+        self.assertFalse(l2.held)
+        for variant in fs2.crash_variants():
+            self.assertIsNone(pm.current_lock_owner_token(variant))
+            out_next2 = pm.DirLockSession(variant, procs2, p2, token="tok-next2", max_attempts=2).run()
+            self.assertEqual(out_next2, pm.Ack(value="tok-next2"))
+
+        # 3. Fresh successor preservation: l_a fails sync_locks_dir and pauses before
+        #    reconcile_failed_acquire; TTL expires and fresh successor l_b acquires; l_a's
+        #    cleanup MUST preserve l_b across live state and ALL crash variants!
+        fs3 = pm.CrashableFS(local_locks=False)
+        procs3 = pm.ProcessTable()
+        pa = _make_proc(host="host-a", boot_id="ba", pid=8101)
+        pb = _make_proc(host="host-b", boot_id="bb", pid=8102)
+        procs3.register(pa)
+        procs3.register(pb)
+        la = pm.DirLockSession(fs3, procs3, pa, token="tok-a", ttl_ms=1_000)
+        _step_until(la, "sync_locks_dir")
+        fs3.add_fault(pm.FaultRule(op="sync_dir", path_contains="/locks", kind="io_error", errno="EIO"))
+        la.step()  # sync_locks_dir hits EIO -> transitions to reconcile_failed_acquire
+        self.assertEqual(la.next_step_name, "reconcile_failed_acquire")
+        fs3.advance_clock(1_001)
+        lb = pm.DirLockSession(fs3, procs3, pb, token="tok-b", ttl_ms=60_000)
+        self.assertEqual(lb.run(), pm.Ack(value="tok-b"))
+        # Now la runs token-scoped reconcile_failed_acquire -> MUST NOT disturb tok-b!
+        out_a = la.run()
+        self.assertIsInstance(out_a, pm.ErrorOutcome)
+        self.assertEqual(pm.current_lock_owner_token(fs3), "tok-b")
+        for variant in fs3.crash_variants():
+            self.assertEqual(pm.current_lock_owner_token(variant), "tok-b")
+
+        # 4. Negative counterexample (skip_reconcile_sync_dir=True): omitting the final
+        #    sync_dir(locks/) resurrects the failed owner after crash and blocks a live contender!
+        fs_bug = pm.CrashableFS(local_locks=True)
+        procs_bug = pm.ProcessTable()
+        procs_bug.register(p1)
+        procs_bug.register(p2)
+        l_bug = pm.DirLockSession(
+            fs_bug,
+            procs_bug,
+            p1,
+            token="tok-resurrect",
+            bug_mode=pm.DirLockFaultMode(skip_reconcile_sync_dir=True),
+        )
+        _step_until(l_bug, "sync_locks_dir")
+        fs_bug.add_fault(
+            pm.FaultRule(op="sync_dir", path_contains="/locks", kind="io_error", errno="EIO")
+        )
+        self.assertIsInstance(l_bug.run(), pm.ErrorOutcome)
+        resurrected = 0
+        for variant in fs_bug.crash_variants():
+            if pm.current_lock_owner_token(variant) == "tok-resurrect":
+                resurrected += 1
+                blocked = pm.DirLockSession(variant, procs_bug, p2, token="tok-blocked", max_attempts=2).run()
+                self.assertIsInstance(blocked, pm.ErrorOutcome)
+                assert isinstance(blocked, pm.ErrorOutcome)
+                self.assertEqual(blocked.error_code, "LOCK_TIMEOUT")
+        self.assertGreater(resurrected, 0)
+
+    # --- A9: Separate proven identity from inconclusive identity in DirLock ---
+
+    def test_a9_dirlock_proven_vs_inconclusive_identity_platform_ns_eperm_and_units(self) -> None:
+        # 1. Linux with missing namespaces (both None, or one None): ESRCH MUST NOT instant-reclaim;
+        #    falls back strictly to fs_now_ms TTL expiry (== ttl_ms fresh, ttl_ms + 1 stale)!
+        for o_ns, l_ns in ((None, None), (None, "4026531836"), ("4026531836", None)):
+            with self.subTest(case="linux_missing_ns", o_ns=o_ns, l_ns=l_ns):
+                fs = pm.CrashableFS(local_locks=True, clock_ms=1_000_000)
+                procs = pm.ProcessTable()
+                p_owner = _make_proc(
+                    host="lin-box", boot_id="b1", pid_ns=o_ns, pid=42, pid_start=100, platform="linux"
+                )
+                p_local = _make_proc(
+                    host="lin-box", boot_id="b1", pid_ns=l_ns, pid=99, pid_start=200, platform="linux"
+                )
+                # p_owner is NOT registered (ESRCH), yet namespace proof is inconclusive!
+                lock = pm.DirLockSession(fs, procs, p_owner, token="tok-lin-ns", ttl_ms=60_000)
+                self.assertIsInstance(lock.run(), pm.Ack)
+                owner_doc = fs.read_json(lock.lock_owner)
+                self.assertFalse(pm.is_lock_owner_stale(fs, procs, p_local, owner_doc, lock.lock_owner))
+                fs.advance_clock(60_000)  # elapsed == ttl_ms -> still fresh!
+                self.assertFalse(pm.is_lock_owner_stale(fs, procs, p_local, owner_doc, lock.lock_owner))
+                fs.advance_clock(1)  # elapsed == ttl_ms + 1 -> stale!
+                self.assertTrue(pm.is_lock_owner_stale(fs, procs, p_local, owner_doc, lock.lock_owner))
+
+        # 2. Darwin with pid_namespace=None IS valid: keeps instant ESRCH & darwin_epoch_us proof!
+        fs_dar = pm.CrashableFS(local_locks=True, clock_ms=1_000_000)
+        procs_dar = pm.ProcessTable()
+        p_dar_owner = _make_proc(
+            host="mac-studio",
+            boot_id="mac-boot-1",
+            pid_ns=None,
+            pid=500,
+            pid_start=1765839600_100000,
+            pid_start_unit="darwin_epoch_us",
+            platform="darwin",
+        )
+        p_dar_obs = _make_proc(
+            host="mac-studio",
+            boot_id="mac-boot-1",
+            pid_ns=None,
+            pid=501,
+            pid_start=1765839600_200000,
+            pid_start_unit="darwin_epoch_us",
+            platform="darwin",
+        )
+        procs_dar.register(p_dar_owner)
+        procs_dar.register(p_dar_obs)
+        lock_dar = pm.DirLockSession(fs_dar, procs_dar, p_dar_owner, token="tok-dar", ttl_ms=60_000)
+        self.assertIsInstance(lock_dar.run(), pm.Ack)
+        dar_doc = fs_dar.read_json(lock_dar.lock_owner)
+        # Same live Darwin process -> fresh.
+        self.assertFalse(pm.is_lock_owner_stale(fs_dar, procs_dar, p_dar_obs, dar_doc, lock_dar.lock_owner))
+        # Subsecond recycled PID (same darwin_epoch_us unit) -> proven dead immediately!
+        p_dar_recycled = _make_proc(
+            host="mac-studio",
+            boot_id="mac-boot-1",
+            pid_ns=None,
+            pid=500,
+            pid_start=1765839600_847392,
+            pid_start_unit="darwin_epoch_us",
+            platform="darwin",
+        )
+        procs_dar.register(p_dar_recycled)
+        self.assertTrue(pm.is_lock_owner_stale(fs_dar, procs_dar, p_dar_obs, dar_doc, lock_dar.lock_owner))
+        # ESRCH on Darwin with null namespace -> proven dead immediately!
+        procs_dar.kill(p_dar_recycled)
+        self.assertTrue(pm.is_lock_owner_stale(fs_dar, procs_dar, p_dar_obs, dar_doc, lock_dar.lock_owner))
+
+        # 3. EPERM alive (never treated as dead!), AND missing pid_start or incomparable
+        #    pid_start_unit on a live PID (0 or EPERM) routes to TTL expiry (NOT permanently non-stale)!
+        for eperm in (False, True):
+            for case in ("incomparable_unit", "missing_obs_start", "missing_owner_start"):
+                with self.subTest(eperm=eperm, case=case):
+                    fs_inc = pm.CrashableFS(local_locks=True, clock_ms=1_000_000)
+                    procs_inc = pm.ProcessTable()
+                    p_own = _make_proc(
+                        host="box",
+                        boot_id="b1",
+                        pid_ns="10",
+                        pid=77,
+                        pid_start=None if case == "missing_owner_start" else 111,
+                        pid_start_unit=None if case == "missing_owner_start" else "linux_jiffies",
+                        platform="linux",
+                    )
+                    p_obs = _make_proc(
+                        host="box",
+                        boot_id="b1",
+                        pid_ns="10",
+                        pid=88,
+                        pid_start=333,
+                        pid_start_unit="linux_jiffies",
+                        platform="linux",
+                    )
+                    lock_inc = pm.DirLockSession(fs_inc, procs_inc, p_own, token="tok-inc", ttl_ms=60_000)
+                    self.assertIsInstance(lock_inc.run(), pm.Ack)
+                    doc_inc = fs_inc.read_json(lock_inc.lock_owner)
+
+                    if case == "incomparable_unit":
+                        p_live = _make_proc(
+                            host="box",
+                            boot_id="b1",
+                            pid_ns="10",
+                            pid=77,
+                            pid_start=999,
+                            pid_start_unit="darwin_epoch_us",
+                            platform="linux",
+                        )
+                    elif case == "missing_obs_start":
+                        p_live = _make_proc(
+                            host="box",
+                            boot_id="b1",
+                            pid_ns="10",
+                            pid=77,
+                            pid_start=None,
+                            pid_start_unit=None,
+                            platform="linux",
+                        )
+                    else:
+                        p_live = _make_proc(
+                            host="box",
+                            boot_id="b1",
+                            pid_ns="10",
+                            pid=77,
+                            pid_start=111,
+                            pid_start_unit="linux_jiffies",
+                            platform="linux",
+                        )
+                    procs_inc.register(p_live, eperm=eperm)
+                    procs_inc.register(p_obs)
+
+                    # At elapsed == 0 and elapsed == ttl_ms -> NOT stale!
+                    self.assertFalse(
+                        pm.is_lock_owner_stale(fs_inc, procs_inc, p_obs, doc_inc, lock_inc.lock_owner)
+                    )
+                    fs_inc.advance_clock(60_000)
+                    self.assertFalse(
+                        pm.is_lock_owner_stale(fs_inc, procs_inc, p_obs, doc_inc, lock_inc.lock_owner)
+                    )
+                    # At elapsed == ttl_ms + 1 -> STALE via filesystem-clock TTL expiry!
+                    fs_inc.advance_clock(1)
+                    self.assertTrue(
+                        pm.is_lock_owner_stale(fs_inc, procs_inc, p_obs, doc_inc, lock_inc.lock_owner)
+                    )
+
+        # 4. EPERM alive WITH matching comparable pid_start -> proven alive (NOT stale)!
+        fs_ep = pm.CrashableFS(local_locks=True, clock_ms=1_000_000)
+        procs_ep = pm.ProcessTable()
+        p_root = _make_proc(host="box", boot_id="b1", pid_ns="10", pid=1, pid_start=100, platform="linux")
+        p_user = _make_proc(host="box", boot_id="b1", pid_ns="10", pid=500, pid_start=500, platform="linux")
+        procs_ep.register(p_root, eperm=True)
+        procs_ep.register(p_user)
+        lock_ep = pm.DirLockSession(fs_ep, procs_ep, p_root, token="tok-root", ttl_ms=60_000)
+        self.assertIsInstance(lock_ep.run(), pm.Ack)
+        ep_doc = fs_ep.read_json(lock_ep.lock_owner)
+        self.assertFalse(pm.is_lock_owner_stale(fs_ep, procs_ep, p_user, ep_doc, lock_ep.lock_owner))
+
+    # --- A10: Bound every DirLock retry & preserve distinct heartbeat mtime states ---
+
+    def test_a10_dirlock_bounds_every_retry_and_preserves_distinct_heartbeat_crash_variants(self) -> None:
+        # 1. Unrecognized non-owner contents inside locks/gc.lock/ (`unexpected`) MUST be
+        #    distinguished from an empty leftover dir and strictly bounded by max_attempts!
+        fs = pm.CrashableFS(local_locks=True)
+        procs = pm.ProcessTable()
+        p1 = _make_proc(pid=9001)
+        procs.register(p1)
+        fs.ensure_dir("/store")
+        fs.ensure_dir("/store/locks")
+        fs.ensure_dir("/store/locks/gc.lock")
+        fs.write_file("/store/locks/gc.lock/unexpected", b"not-an-owner", excl=True)
+        fs.sync_file("/store/locks/gc.lock/unexpected")
+        fs.sync_dir("/store/locks/gc.lock")
+
+        for budget in (1, 3):
+            with self.subTest(unrecognized_budget=budget):
+                sess = pm.DirLockSession(fs, procs, p1, token=f"tok-unrec-{budget}", max_attempts=budget)
+                out = sess.run()
+                self.assertIsInstance(out, pm.ErrorOutcome)
+                assert isinstance(out, pm.ErrorOutcome)
+                self.assertEqual(out.error_code, "LOCK_TIMEOUT")
+                self.assertEqual(sess._attempts, budget)
+                self.assertIn("unrecognized", out.message.lower())
+                # Unrecognized file left untouched online; contender cleaned own .tmp dir!
+                self.assertTrue(fs.is_file("/store/locks/gc.lock/unexpected"))
+                self.assertFalse(fs.is_dir(sess.tmp_dir))
+
+        # Contrast: genuinely EMPTY leftover directory locks/gc.lock/ is cleanly replaced on attempt 1!
+        fs_empty = pm.CrashableFS(local_locks=True)
+        fs_empty.ensure_dir("/store")
+        fs_empty.ensure_dir("/store/locks")
+        fs_empty.ensure_dir("/store/locks/gc.lock")
+        sess_empty = pm.DirLockSession(fs_empty, procs, p1, token="tok-empty-ok", max_attempts=1)
+        self.assertEqual(sess_empty.run(), pm.Ack(value="tok-empty-ok"))
+        self.assertEqual(sess_empty._attempts, 1)
+
+        # 2. Exact Review A heartbeat schedule: TTL=1000, heartbeat at +750, observe at +1050
+        #    from another host -> crash_variants() MUST preserve BOTH dropped-heartbeat (stale)
+        #    AND retained-heartbeat (fresh) outcomes!
+        fs_hb = pm.CrashableFS(local_locks=False, clock_ms=1_000_000)
+        procs_hb = pm.ProcessTable()
+        p_host_a = _make_proc(host="host-a", boot_id="boot-a", pid=101)
+        p_host_b = _make_proc(host="host-b", boot_id="boot-b", pid=202)
+        procs_hb.register(p_host_a)
+        procs_hb.register(p_host_b)
+
+        lock_a = pm.DirLockSession(fs_hb, procs_hb, p_host_a, token="tok-hb", ttl_ms=1_000)
+        self.assertEqual(lock_a.run(), pm.Ack(value="tok-hb"))
+        fs_hb.advance_clock(750)  # t = 1_000_750
+        self.assertTrue(lock_a.heartbeat())  # unsynced touch updates mtime_ms to 1_000_750
+        fs_hb.advance_clock(300)  # t = 1_001_050 (1050ms since acquire, 300ms since heartbeat)
+
+        variants = fs_hb.crash_variants()
+        self.assertEqual(len(variants), 2)
+        stale_outcomes: set[bool] = set()
+        observed_mtimes: set[int] = set()
+        for variant in variants:
+            owner_doc = variant.read_json(lock_a.lock_owner)
+            observed_mtimes.add(variant.stat_mtime_ms(lock_a.lock_owner))
+            stale_outcomes.add(
+                pm.is_lock_owner_stale(variant, procs_hb, p_host_b, owner_doc, lock_a.lock_owner)
+            )
+        self.assertEqual(observed_mtimes, {1_000_000, 1_000_750})
+        self.assertEqual(stale_outcomes, {True, False})
 
 
 if __name__ == "__main__":

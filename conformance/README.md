@@ -61,18 +61,21 @@ these schemas directly.
 
 ## Fixture Suites
 
-- **[fixtures/strict-json/cases.json](fixtures/strict-json/cases.json):** 25 raw-byte
+- **[fixtures/strict-json/cases.json](fixtures/strict-json/cases.json):** 27 raw-byte
   `fsqlite.json` files on disk covering valid `wal`, `snapshot`, and `wal+cas`
   descriptors, duplicate `"format"` keys, decimal/exponent/string/boolean `app_id`
-  encodings, wrong `app_id`, unknown `f2.0` keys, forbidden `durability="cache"` paired
+  encodings, non-JSON numeric constants (`NaN`, `Infinity`) rejected before format
+  dispatch, wrong `app_id`, unknown `f2.0` keys, forbidden `durability="cache"` paired
   with `blobs_mode="cas"` (`cache-with-cas.json`), leading UTF-8 BOM (`0xEF 0xBB 0xBF`),
   exact `65537`-byte oversized JSON, `f1.0`/`f3.0` unsupported format dispatch, invalid
   enum/UUID/timestamp values, truncated JSON, and non-object JSON arrays.
-- **[fixtures/recognition/cases.json](fixtures/recognition/cases.json):** Declarative
+- **[fixtures/recognition/cases.json](fixtures/recognition/cases.json):** 37 declarative
   directory-setup recipes for all six recognition states (`not-a-store`, `in-flight`,
-  `invalid`, `unsupported`, `corrupt`, `healthy`) across structural and deep checks,
-  plus non-root `EACCES` permission probes (`requires_permission_bits: true`) that MUST
-  propagate `IoError` (`exit 1`).
+  `invalid`, `unsupported`, `corrupt`, `healthy`) across structural and deep checks
+  (including isolated snapshot manifest SHA-256 mismatch, surgically corrupted WAL
+  B-tree pages, independent CAS registry and CAS blob negative cases, and distinct
+  caller `foreign_key_violations` reporting), plus non-root `EACCES` permission probes
+  (`requires_permission_bits: true`) that MUST propagate `IoError` (`exit 1`).
 - **[fixtures/mountinfo/cases.json](fixtures/mountinfo/cases.json):** Raw Linux
   `/proc/self/mountinfo` files testing hidden-child NFS over-mounts, stacked
   same-mountpoint over-mounts (`parent_id` equal to shadowed `mount_id`), `STATX_MNT_ID`
@@ -83,30 +86,34 @@ these schemas directly.
 - **[fixtures/dirlock/cases.json](fixtures/dirlock/cases.json):** Cross-language
   `owner-<token>.json` wire vectors with nonzero-subsecond Darwin `darwin_epoch_us`
   microseconds, Linux `/proc/<pid>/stat` parsing samples with spaces and parentheses in
-  `comm`, `boot_id` / `pid_namespace` checks, `local_locks=true` vs.
-  `local_locks=false` boot-ID reclaim gating, `EPERM` treated as alive,
-  `null`/incomparable fallback, and strict `fs_now_ms - mtime_ms > ttl_ms` boundary
-  cases.
+  `comm`, explicit `platform` (`linux` vs.
+  `darwin`) `pid_namespace` checks (two equal non-null namespaces on Linux; `null` valid
+  on Darwin), `boot_id` and `local_locks` reclaim gating, `EPERM` treated as alive,
+  missing or incomparable `pid_start` routing to strict `fs_now_ms - mtime_ms > ttl_ms`
+  boundary expiry.
 - **[fixtures/schedules/schedules.json](fixtures/schedules/schedules.json):** Structured
   catalog of all 13 normative conformance categories, the Cross-Language JSON Numeric
-  Profile (`+-(2^53 - 1)` finite binary64 safe-integer boundary), and black-box
-  schedules spanning `A1`-`A18`, `A20`-`A23`, `A26`-`A27`, `B1`-`B8`, `C1`-`C17`,
-  `D1`-`D8`, and `E1`-`E14`.
+  Profile (`+-(2^53 - 1)` finite binary64 safe-integer boundary including post-rounding
+  rejection of `9007199254740991.5`), and black-box schedules spanning `A1`-`A18`,
+  `A20`-`A23`, `A26`-`A27`, `B1`-`B8`, `C1`-`C17`, `D1`-`D8`, `E1`-`E14`, and
+  `F1`-`F10`.
 
 ## Adapter CLI Contract (`--cli`)
 
 Any conforming Python, TypeScript, or Rust implementation connects to the black-box
-conformance runner via a single CLI command passed through `--cli`:
+conformance runner by passing separate command argv tokens after `--cli` (place runner
+flags such as `--suite` or `--json` before `--cli`, quoting only individual arguments as
+needed):
 
 ```bash
 # Python implementation
-python3 conformance/runner.py --cli "uv run --directory packages/python --frozen fsqlite"
+python3 conformance/runner.py --cli uv run --directory packages/python --frozen fsqlite
 
 # TypeScript implementation
-python3 conformance/runner.py --cli "node packages/typescript/dist/cli.js"
+python3 conformance/runner.py --cli node packages/typescript/dist/cli.js
 
 # Rust implementation
-python3 conformance/runner.py --cli "target/debug/fsqlite"
+python3 conformance/runner.py --cli target/debug/fsqlite
 ```
 
 The CLI executable invoked via `--cli` MUST satisfy four rules:

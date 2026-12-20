@@ -302,6 +302,7 @@
   "decision_cases": [
     {
       "id": "reclaim-b3-same-host-boot-id-differs-local-locks-true",
+      "platform": "linux",
       "description": "B3: Same host with different non-null boot_id on local_locks=true proves local host rebooted -> instant reclaim even within TTL.",
       "local_locks": true,
       "local_identity": {
@@ -339,6 +340,7 @@
     },
     {
       "id": "reclaim-b3-same-host-boot-id-differs-local-locks-false-within-ttl",
+      "platform": "linux",
       "description": "B3: Same hostname with different boot_id on shared mount (local_locks=false) is INCONCLUSIVE (distinct containers/hosts can share hostname) -> MUST NOT reclaim within TTL.",
       "local_locks": false,
       "local_identity": {
@@ -376,6 +378,7 @@
     },
     {
       "id": "reclaim-b3-same-host-boot-id-differs-local-locks-false-ttl-expired",
+      "platform": "linux",
       "description": "B3: Same hostname with different boot_id on shared mount (local_locks=false) falls back to fs_now_ms TTL and reclaims once fs_now_ms - mtime_ms > ttl_ms.",
       "local_locks": false,
       "local_identity": {
@@ -414,6 +417,7 @@
     },
     {
       "id": "reclaim-same-boot-esrch-dead-on-shared-mount",
+      "platform": "linux",
       "description": "Same host + same non-null boot_id + same non-null pid_namespace with kill(pid, 0) == ESRCH proves dead on both local_locks=true and local_locks=false.",
       "local_locks": false,
       "local_identity": {
@@ -450,7 +454,8 @@
     },
     {
       "id": "reclaim-eperm-treated-as-alive",
-      "description": "kill(owner.pid, 0) returning EPERM MUST be treated as ALIVE (never proof of death).",
+      "platform": "linux",
+      "description": "kill(owner.pid, 0) returning EPERM MUST be treated as ALIVE (never proof of death); with unreadable observed_pid_start and fresh heartbeat within TTL, lock is NOT stale.",
       "local_locks": true,
       "local_identity": {
         "host": "worker-01",
@@ -485,8 +490,84 @@
       ]
     },
     {
+      "id": "reclaim-eperm-matching-start-alive",
+      "platform": "linux",
+      "description": "kill(owner.pid, 0) returning EPERM with readable matching pid_start confirms the same live process (ALIVE).",
+      "local_locks": true,
+      "local_identity": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid_start_unit": "linux_jiffies"
+      },
+      "owner": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid": 1,
+        "pid_start": 100,
+        "pid_start_unit": "linux_jiffies",
+        "ttl_ms": 60000
+      },
+      "os_probe": {
+        "kill_0_result": "EPERM",
+        "observed_pid_start": 100
+      },
+      "clock": {
+        "fs_now_ms": 1765839610000,
+        "owner_mtime_ms": 1765839600000
+      },
+      "expected": {
+        "stale": false,
+        "reason": "alive_eperm_matching_identity",
+        "allow_instant_reclaim": false
+      },
+      "spec_refs": [
+        "A18"
+      ]
+    },
+    {
+      "id": "reclaim-eperm-missing-start-ttl-expired",
+      "platform": "linux",
+      "description": "kill(owner.pid, 0) returning EPERM with missing observed_pid_start is inconclusive for PID-reuse proof and routes to fs_now_ms TTL expiry (60001 ms > 60000 ms -> stale).",
+      "local_locks": true,
+      "local_identity": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid_start_unit": "linux_jiffies"
+      },
+      "owner": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid": 1,
+        "pid_start": 100,
+        "pid_start_unit": "linux_jiffies",
+        "ttl_ms": 60000
+      },
+      "os_probe": {
+        "kill_0_result": "EPERM",
+        "observed_pid_start": null
+      },
+      "clock": {
+        "fs_now_ms": 1765839660001,
+        "owner_mtime_ms": 1765839600000
+      },
+      "expected": {
+        "stale": true,
+        "reason": "ttl_expired",
+        "allow_instant_reclaim": false
+      },
+      "spec_refs": [
+        "A18",
+        "B8"
+      ]
+    },
+    {
       "id": "reclaim-darwin-subsecond-pid-recycled",
-      "description": "Darwin PID reuse detected even when tv_sec is equal and only subsecond microseconds differ (darwin_epoch_us).",
+      "platform": "darwin",
+      "description": "Darwin PID reuse detected even when tv_sec is equal and only subsecond microseconds differ (darwin_epoch_us); null pid_namespace is valid on Darwin.",
       "local_locks": true,
       "local_identity": {
         "host": "mac-studio.local",
@@ -522,7 +603,8 @@
     },
     {
       "id": "reclaim-darwin-same-pid-and-start-alive",
-      "description": "Darwin same host, same boot_id, kill(0)==0, and identical darwin_epoch_us -> ALIVE.",
+      "platform": "darwin",
+      "description": "Darwin same host, same boot_id, null pid_namespace, kill(0)==0, and identical darwin_epoch_us -> ALIVE.",
       "local_locks": true,
       "local_identity": {
         "host": "mac-studio.local",
@@ -557,7 +639,45 @@
       ]
     },
     {
+      "id": "reclaim-darwin-null-pid-namespace-esrch-dead",
+      "platform": "darwin",
+      "description": "Darwin has no Linux PID namespaces (null pid_namespace is valid): same host + same non-null boot_id + ESRCH proves dead for instant reclaim.",
+      "local_locks": true,
+      "local_identity": {
+        "host": "mac-studio.local",
+        "boot_id": "9f8e7d6c-5b4a-4321-8765-43210fedcba9",
+        "pid_namespace": null,
+        "pid_start_unit": "darwin_epoch_us"
+      },
+      "owner": {
+        "host": "mac-studio.local",
+        "boot_id": "9f8e7d6c-5b4a-4321-8765-43210fedcba9",
+        "pid_namespace": null,
+        "pid": 48210,
+        "pid_start": 1765839600847392,
+        "pid_start_unit": "darwin_epoch_us",
+        "ttl_ms": 60000
+      },
+      "os_probe": {
+        "kill_0_result": "ESRCH",
+        "observed_pid_start": null
+      },
+      "clock": {
+        "fs_now_ms": 1765839602000,
+        "owner_mtime_ms": 1765839600000
+      },
+      "expected": {
+        "stale": true,
+        "reason": "same_host_pid_dead",
+        "allow_instant_reclaim": true
+      },
+      "spec_refs": [
+        "A18"
+      ]
+    },
+    {
       "id": "reclaim-linux-different-pid-namespace-inconclusive",
+      "platform": "linux",
       "description": "Linux containers sharing host and boot_id but different pid_namespace MUST treat PID identity as inconclusive and wait for fs_now_ms TTL expiry.",
       "local_locks": true,
       "local_identity": {
@@ -593,7 +713,83 @@
       ]
     },
     {
+      "id": "reclaim-linux-null-pid-namespace-fresh-heartbeat",
+      "platform": "linux",
+      "description": "Linux requires two equal non-null pid_namespace values for local PID proof; when both pid_namespace values are null on Linux, ESRCH is inconclusive and fresh heartbeat within TTL MUST return false.",
+      "local_locks": true,
+      "local_identity": {
+        "host": "k8s-node-1",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": null,
+        "pid_start_unit": "linux_jiffies"
+      },
+      "owner": {
+        "host": "k8s-node-1",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": null,
+        "pid": 42,
+        "pid_start": 777,
+        "pid_start_unit": "linux_jiffies",
+        "ttl_ms": 60000
+      },
+      "os_probe": {
+        "kill_0_result": "ESRCH",
+        "observed_pid_start": null
+      },
+      "clock": {
+        "fs_now_ms": 1765839605000,
+        "owner_mtime_ms": 1765839600000
+      },
+      "expected": {
+        "stale": false,
+        "reason": "inconclusive_linux_null_pid_namespace",
+        "allow_instant_reclaim": false
+      },
+      "spec_refs": [
+        "A18"
+      ]
+    },
+    {
+      "id": "reclaim-linux-null-pid-namespace-ttl-expired",
+      "platform": "linux",
+      "description": "Linux with null pid_namespace falls back to fs_now_ms TTL expiry and reclaims once fs_now_ms - mtime_ms > ttl_ms (60001 ms > 60000 ms).",
+      "local_locks": true,
+      "local_identity": {
+        "host": "k8s-node-1",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": null,
+        "pid_start_unit": "linux_jiffies"
+      },
+      "owner": {
+        "host": "k8s-node-1",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": null,
+        "pid": 42,
+        "pid_start": 777,
+        "pid_start_unit": "linux_jiffies",
+        "ttl_ms": 60000
+      },
+      "os_probe": {
+        "kill_0_result": "ESRCH",
+        "observed_pid_start": null
+      },
+      "clock": {
+        "fs_now_ms": 1765839660001,
+        "owner_mtime_ms": 1765839600000
+      },
+      "expected": {
+        "stale": true,
+        "reason": "ttl_expired",
+        "allow_instant_reclaim": false
+      },
+      "spec_refs": [
+        "A18",
+        "B8"
+      ]
+    },
+    {
       "id": "reclaim-null-boot-id-inconclusive",
+      "platform": "linux",
       "description": "Null owner.boot_id or local_boot_id is inconclusive even on same host -> never instant-reclaim; fall back to fs_now_ms TTL.",
       "local_locks": true,
       "local_identity": {
@@ -630,7 +826,8 @@
     },
     {
       "id": "reclaim-mismatched-pid-start-unit-inconclusive",
-      "description": "Mismatched pid_start_unit (darwin_epoch_us vs linux_jiffies) is incomparable and inconclusive -> fall back to fs_now_ms TTL.",
+      "platform": "linux",
+      "description": "Mismatched pid_start_unit (darwin_epoch_us vs linux_jiffies) is incomparable and inconclusive -> fall back to fs_now_ms TTL (fresh heartbeat within TTL -> false).",
       "local_locks": true,
       "local_identity": {
         "host": "worker-01",
@@ -665,7 +862,160 @@
       ]
     },
     {
+      "id": "reclaim-mismatched-pid-start-unit-ttl-exact-boundary",
+      "platform": "linux",
+      "description": "Live PID with incomparable pid_start_unit routes to fs_now_ms TTL expiry: exact boundary 60000 ms == 60000 ms is NOT stale.",
+      "local_locks": true,
+      "local_identity": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid_start_unit": "linux_jiffies"
+      },
+      "owner": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid": 9001,
+        "pid_start": 1765839600847392,
+        "pid_start_unit": "darwin_epoch_us",
+        "ttl_ms": 60000
+      },
+      "os_probe": {
+        "kill_0_result": "0",
+        "observed_pid_start": 55555
+      },
+      "clock": {
+        "fs_now_ms": 1765839660000,
+        "owner_mtime_ms": 1765839600000
+      },
+      "expected": {
+        "stale": false,
+        "reason": "within_ttl_exact_boundary",
+        "allow_instant_reclaim": false
+      },
+      "spec_refs": [
+        "A18",
+        "B8"
+      ]
+    },
+    {
+      "id": "reclaim-mismatched-pid-start-unit-ttl-expired",
+      "platform": "linux",
+      "description": "Live PID with incomparable pid_start_unit routes to fs_now_ms TTL expiry: 60001 ms > 60000 ms MUST return stale=true.",
+      "local_locks": true,
+      "local_identity": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid_start_unit": "linux_jiffies"
+      },
+      "owner": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid": 9001,
+        "pid_start": 1765839600847392,
+        "pid_start_unit": "darwin_epoch_us",
+        "ttl_ms": 60000
+      },
+      "os_probe": {
+        "kill_0_result": "0",
+        "observed_pid_start": 55555
+      },
+      "clock": {
+        "fs_now_ms": 1765839660001,
+        "owner_mtime_ms": 1765839600000
+      },
+      "expected": {
+        "stale": true,
+        "reason": "ttl_expired",
+        "allow_instant_reclaim": false
+      },
+      "spec_refs": [
+        "A18",
+        "B8"
+      ]
+    },
+    {
+      "id": "reclaim-missing-pid-start-ttl-exact-boundary",
+      "platform": "linux",
+      "description": "Live PID with missing observed_pid_start routes to fs_now_ms TTL expiry: exact boundary 60000 ms == 60000 ms is NOT stale.",
+      "local_locks": true,
+      "local_identity": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid_start_unit": "linux_jiffies"
+      },
+      "owner": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid": 9001,
+        "pid_start": 55555,
+        "pid_start_unit": "linux_jiffies",
+        "ttl_ms": 60000
+      },
+      "os_probe": {
+        "kill_0_result": "0",
+        "observed_pid_start": null
+      },
+      "clock": {
+        "fs_now_ms": 1765839660000,
+        "owner_mtime_ms": 1765839600000
+      },
+      "expected": {
+        "stale": false,
+        "reason": "within_ttl_exact_boundary",
+        "allow_instant_reclaim": false
+      },
+      "spec_refs": [
+        "A18",
+        "B8"
+      ]
+    },
+    {
+      "id": "reclaim-missing-pid-start-ttl-expired",
+      "platform": "linux",
+      "description": "Live PID with missing observed_pid_start routes to fs_now_ms TTL expiry: 60001 ms > 60000 ms MUST return stale=true.",
+      "local_locks": true,
+      "local_identity": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid_start_unit": "linux_jiffies"
+      },
+      "owner": {
+        "host": "worker-01",
+        "boot_id": "11111111-1111-4111-8111-111111111111",
+        "pid_namespace": "4026531836",
+        "pid": 9001,
+        "pid_start": 55555,
+        "pid_start_unit": "linux_jiffies",
+        "ttl_ms": 60000
+      },
+      "os_probe": {
+        "kill_0_result": "0",
+        "observed_pid_start": null
+      },
+      "clock": {
+        "fs_now_ms": 1765839660001,
+        "owner_mtime_ms": 1765839600000
+      },
+      "expected": {
+        "stale": true,
+        "reason": "ttl_expired",
+        "allow_instant_reclaim": false
+      },
+      "spec_refs": [
+        "A18",
+        "B8"
+      ]
+    },
+    {
       "id": "reclaim-ttl-boundary-exact-equal-not-stale",
+      "platform": "linux",
       "description": "Cross-host TTL boundary: fs_now_ms - mtime_ms == ttl_ms (60000 == 60000) is NOT strictly greater than ttl_ms -> NOT stale.",
       "local_locks": false,
       "local_identity": {
@@ -703,6 +1053,7 @@
     },
     {
       "id": "reclaim-ttl-boundary-one-ms-past-stale",
+      "platform": "linux",
       "description": "Cross-host TTL boundary: fs_now_ms - mtime_ms == ttl_ms + 1 (60001 > 60000) -> STALE.",
       "local_locks": false,
       "local_identity": {
@@ -740,6 +1091,7 @@
     },
     {
       "id": "reclaim-ttl-negative-clock-skew-not-stale",
+      "platform": "linux",
       "description": "Negative fs_now_ms - mtime_ms (-5000 ms) MUST NOT be treated as expired; local wall clock ahead of heartbeat_at MUST NOT override fs_now_ms.",
       "local_locks": false,
       "local_identity": {

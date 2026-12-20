@@ -541,6 +541,12 @@
             "object",
             "null"
           ],
+          "additional_properties": false,
+          "required_keys": [
+            "epoch",
+            "revision",
+            "vacuum_state"
+          ],
           "description": "Current fsqlite_revision tuple on wal stores when opened; null on snapshot stores or header-only fallback.",
           "fields": {
             "epoch": {
@@ -589,7 +595,9 @@
         "C17",
         "D6",
         "E8",
-        "E14"
+        "E14",
+        "F4",
+        "F6"
       ],
       "flag_combinations": [
         {
@@ -680,7 +688,7 @@
               }
             }
           },
-          "notes": "Always validates fsqlite_blob_refs schema (registry_version == 1) and target table/column existence when blobs_mode == \"cas\", even without --blobs (C13). Verifies gap-free commits/1..H receipts, HEAD H, and all still-present historical snapshots < H while treating absent < H payloads as legally reclaimed (C11, C17)."
+          "notes": "Always validates fsqlite_blob_refs schema (registry_version == 1) and target table/column existence when blobs_mode == \"cas\", even without --blobs (C13). Verifies gap-free commits/1..H receipts enforcing exact <12-digit-version>-<attempt_id>.sqlite receipt filename binding (F4), performs bounded read_latest revalidation on stale cached head ENOENT after offline GC (distinguishing IoError exit 1 from missing HEAD corrupt exit 3, F6), and verifies HEAD H plus all still-present historical snapshots < H while treating absent < H payloads as legally reclaimed (C11, C17)."
         },
         {
           "id": "validate-deep-blobs-cas",
@@ -836,6 +844,7 @@
             "object",
             "null"
           ],
+          "additional_properties": false,
           "required_keys": [
             "would_relocate_wal_cache",
             "effective_path",
@@ -931,6 +940,7 @@
             "object",
             "null"
           ],
+          "additional_properties": false,
           "description": "Explicitly null on non-healthy states; populated object on exit 0.",
           "required_keys": [
             "page_size",
@@ -1071,13 +1081,41 @@
           "type": "array",
           "items": {
             "type": "object",
+            "additional_properties": false,
             "required_keys": [
               "name",
               "stale",
               "token",
               "host",
               "pid"
-            ]
+            ],
+            "fields": {
+              "name": {
+                "type": "string"
+              },
+              "stale": {
+                "type": "boolean"
+              },
+              "token": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "host": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pid": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              }
+            }
           },
           "description": "Read-only inspection of locks/<name>.lock/ entries without creating clock probe files."
         },
@@ -1085,12 +1123,31 @@
           "type": "array",
           "items": {
             "type": "object",
+            "additional_properties": false,
             "required_keys": [
               "severity",
               "code",
               "message",
               "hint"
-            ]
+            ],
+            "fields": {
+              "severity": {
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string",
+                "min_length": 1
+              },
+              "hint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
           }
         }
       }
@@ -1112,6 +1169,7 @@
             "object",
             "null"
           ],
+          "additional_properties": false,
           "description": "Explicitly null on failure; populated on exit 0.",
           "required_keys": [
             "vacuum",
@@ -1133,6 +1191,7 @@
             },
             "checkpoint": {
               "type": "object",
+              "additional_properties": false,
               "required_keys": [
                 "busy",
                 "log",
@@ -1201,8 +1260,17 @@
         "E4",
         "E6",
         "E7",
-        "E8"
+        "E8",
+        "F2",
+        "F4"
       ],
+      "library_signature_contract": {
+        "spec_ref": "F2",
+        "python": "gc(*, dry_run: bool = True, quiescent: bool = False, retain: int = 2)",
+        "typescript": "gc(options?: { dryRun?: boolean; quiescent?: boolean; retain?: number })",
+        "rust": "gc(options: GcOptions)",
+        "notes": "Python gc is strictly keyword-only and rejects positional booleans before any I/O; TypeScript and Rust require named options objects/structs (F2)."
+      },
       "defaults": {
         "dry_run": true,
         "quiescent": false,
@@ -1277,7 +1345,7 @@
           "effective_quiescent": true,
           "expected_exit_code": 0,
           "deletions_allowed": true,
-          "notes": "ONLY flag combination that deletes (E7). Runs unified 4-phase GC under ONE locks/gc.lock/ (E4), requiring a qualified coherent mount profile on shared mounts, read_latest freshness discovery, and complete gap-free commits/1..H verification (E6); Phase 1 sync_dir(commits/)+sync_dir(snapshots/) and preflight verification of HEAD H (missing H always corrupt) plus all still-present historical snapshots in [max(1, H - retain + 1) .. H - 1] (legally reclaimed absent < H allowed, E8) and fsqlite_blob_refs before any deletion; Phase 2 live blob set; Phase 3 durably retires excluded snapshots and orphans strictly BEFORE Phase 4 sweeps blobs/cas/ and abandoned staging (E4)."
+          "notes": "ONLY flag combination that deletes (E7). Runs unified 4-phase GC under ONE locks/gc.lock/ (E4), requiring a qualified coherent mount profile on shared mounts, read_latest freshness discovery, and complete gap-free commits/1..H verification enforcing exact <12-digit-version>-<attempt_id>.sqlite receipt filename binding (E6, F4); Phase 1 sync_dir(commits/)+sync_dir(snapshots/) and preflight verification of HEAD H (missing H always corrupt) plus all still-present historical snapshots in [max(1, H - retain + 1) .. H - 1] (legally reclaimed absent < H allowed, E8) and fsqlite_blob_refs before any deletion; Phase 2 live blob set; Phase 3 durably retires excluded snapshots and orphans strictly BEFORE Phase 4 sweeps blobs/cas/ and abandoned staging (E4)."
         },
         {
           "id": "gc-dry-run-with-apply-rejected",
@@ -1314,6 +1382,7 @@
             "object",
             "null"
           ],
+          "additional_properties": false,
           "description": "Explicitly null on operational/corruption errors; populated on exit 0.",
           "required_keys": [
             "dry_run",
@@ -1399,6 +1468,7 @@
             "object",
             "null"
           ],
+          "additional_properties": false,
           "description": "Explicitly null on failure; populated on exit 0.",
           "required_keys": [
             "dest",

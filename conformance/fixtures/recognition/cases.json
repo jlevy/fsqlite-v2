@@ -531,12 +531,42 @@
       "setup": {
         "base_engine": "wal",
         "write_descriptor": true,
-        "write_db": false,
-        "files": {
-          "data.sqlite": "SQLite format 3\u0000CORRUPT-HEADER-AND-PAGES-NOT-A-VALID-BTREE"
-        }
+        "write_db": true,
+        "corrupt_app_table_btree": true
       },
       "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural",
+          "expected_checks": {
+            "verified_checksums": false,
+            "verified_sqlite_integrity": false,
+            "verified_blobs": null,
+            "foreign_key_violations": null,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        },
+        {
+          "command": "validate",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural",
+          "expected_checks": {
+            "verified_checksums": false,
+            "verified_sqlite_integrity": false,
+            "verified_blobs": null,
+            "foreign_key_violations": null,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        },
         {
           "command": "validate",
           "flags": [
@@ -554,7 +584,7 @@
         "C13",
         "D6"
       ],
-      "notes": "Corrupted SQLite database file fails header and PRAGMA quick_check under validate --deep as corrupt (exit 3)."
+      "notes": "Real f2.0 WAL SQLite DB (>= 8 KiB) with intact 100-byte header, application_id, indexed fsqlite_meta lookups, and fsqlite_revision, but a surgically corrupted application table B-tree page: structural checks pass (healthy, exit 0) while PRAGMA quick_check under validate --deep fails as corrupt (exit 3)."
     },
     {
       "id": "corrupt-snapshot-missing-head-snapshot",
@@ -624,6 +654,22 @@
         },
         {
           "command": "validate",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural",
+          "expected_checks": {
+            "verified_checksums": false,
+            "verified_sqlite_integrity": false,
+            "verified_blobs": null,
+            "foreign_key_violations": null,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        },
+        {
+          "command": "validate",
           "flags": [
             "--deep"
           ],
@@ -640,7 +686,7 @@
         "D6",
         "E14"
       ],
-      "notes": "Same-size HEAD snapshot whose SHA-256 disagrees with manifest.sha256 passes structural check (O(1) in DB byte size, honestly reporting verified_checksums: false) and MUST fail validate --deep as corrupt (exit 3)."
+      "notes": "Completely intact HEAD SQLite snapshot (all 4 indexed fsqlite_meta lookups, exact size_bytes, and PRAGMA quick_check pass) where ONLY commits/000000000001.json sha256 differs: structural info/validate pass (healthy, exit 0, verified_checksums: false) while validate --deep MUST fail checksum verification as corrupt (exit 3)."
     },
     {
       "id": "corrupt-snapshot-receipt-gap",
@@ -672,6 +718,240 @@
         "D6"
       ],
       "notes": "Missing commits/000000000001.json receipt while commits/000000000002.json exists violates permanent gap-free commits/1..H invariant -> corrupt (exit 3) under --deep."
+    },
+    {
+      "id": "corrupt-cas-missing-registry",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "blobs_mode": "cas",
+        "omit_blob_refs_table": true,
+        "write_descriptor": true,
+        "write_db": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural"
+        },
+        {
+          "command": "validate",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural"
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "A5",
+        "C13",
+        "D6"
+      ],
+      "notes": "blobs_mode=\"cas\" store missing fsqlite_blob_refs table passes structural recognition and MUST fail validate --deep even WITHOUT --blobs as corrupt (exit 3)."
+    },
+    {
+      "id": "corrupt-cas-wrong-registry-version",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "blobs_mode": "cas",
+        "blob_refs_registry_version": 2,
+        "write_descriptor": true,
+        "write_db": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural"
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "A5",
+        "C13",
+        "D6"
+      ],
+      "notes": "blobs_mode=\"cas\" store with unsupported fsqlite_blob_refs.registry_version (2 instead of 1) MUST fail validate --deep even WITHOUT --blobs as corrupt (exit 3)."
+    },
+    {
+      "id": "corrupt-cas-bad-target-column",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "blobs_mode": "cas",
+        "blob_refs_bad_target": [
+          "missing_table",
+          "missing_column"
+        ],
+        "write_descriptor": true,
+        "write_db": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural"
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "A5",
+        "C13",
+        "D6"
+      ],
+      "notes": "blobs_mode=\"cas\" store whose fsqlite_blob_refs names a non-existent table/column MUST fail validate --deep even WITHOUT --blobs as corrupt (exit 3)."
+    },
+    {
+      "id": "corrupt-cas-missing-blob",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "blobs_mode": "cas",
+        "cas_payloads": [
+          "fsqlite-missing-cas-blob"
+        ],
+        "drop_cas_blob": true,
+        "write_descriptor": true,
+        "write_db": true
+      },
+      "invocations": [
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "deep",
+          "expected_checks": {
+            "verified_checksums": null,
+            "verified_sqlite_integrity": true,
+            "verified_blobs": false,
+            "foreign_key_violations": 0,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep",
+            "--blobs"
+          ],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "A5",
+        "C13",
+        "D6"
+      ],
+      "notes": "Valid fsqlite_blob_refs and DB referencing a missing blobs/cas/<xx>/<hash> payload passes validate --deep (verified_blobs=false) and MUST fail validate --deep --blobs as corrupt (exit 3)."
+    },
+    {
+      "id": "corrupt-cas-tampered-blob",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "blobs_mode": "cas",
+        "cas_payloads": [
+          "fsqlite-tampered-cas-blob"
+        ],
+        "tamper_cas_blob": true,
+        "write_descriptor": true,
+        "write_db": true
+      },
+      "invocations": [
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "deep",
+          "expected_checks": {
+            "verified_checksums": null,
+            "verified_sqlite_integrity": true,
+            "verified_blobs": false,
+            "foreign_key_violations": 0,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep",
+            "--blobs"
+          ],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "A5",
+        "C13",
+        "D6"
+      ],
+      "notes": "Valid fsqlite_blob_refs and DB where blobs/cas/<xx>/<hash> has same byte length but mismatched SHA-256 passes validate --deep (verified_blobs=false) and MUST fail validate --deep --blobs as corrupt (exit 3)."
     },
     {
       "id": "healthy-wal-basic",
@@ -796,6 +1076,9 @@
       "setup": {
         "base_engine": "wal",
         "blobs_mode": "cas",
+        "cas_payloads": [
+          "fsqlite-healthy-cas-blob"
+        ],
         "write_descriptor": true,
         "write_db": true
       },
@@ -844,6 +1127,61 @@
         "D6"
       ],
       "notes": "Valid wal CAS store passes --deep (verified_blobs=false) and --deep --blobs (verified_blobs=true)."
+    },
+    {
+      "id": "healthy-wal-caller-fk-violation-distinct",
+      "category": "healthy",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "durability": "authoritative",
+        "blobs_mode": "none",
+        "inject_caller_fk_violation": true,
+        "write_descriptor": true,
+        "write_db": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural",
+          "expected_checks": {
+            "verified_checksums": false,
+            "verified_sqlite_integrity": false,
+            "verified_blobs": null,
+            "foreign_key_violations": null,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "deep",
+          "expected_checks": {
+            "verified_checksums": null,
+            "verified_sqlite_integrity": true,
+            "verified_blobs": null,
+            "foreign_key_violations": 1,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C13",
+        "D6"
+      ],
+      "notes": "Valid wal store with 1 caller PRAGMA foreign_key_check violation MUST remain healthy (exit 0) and report checks.foreign_key_violations == 1 distinctly without misclassifying storage as corrupt (exit 3)."
     },
     {
       "id": "healthy-snapshot-basic",

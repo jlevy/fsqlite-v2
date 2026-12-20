@@ -393,6 +393,39 @@
         "E12"
       ],
       "notes": "durability=\"cache\" paired with blobs_mode=\"cas\" is forbidden in f2.0 (E12); authoritative CasBlobs stores require durability=\"authoritative\", so on-disk descriptors combining cache + cas MUST classify as invalid (exit 4, INVALID_DESCRIPTOR)."
+    },
+    {
+      "id": "strict-nan-constant",
+      "file": "nan-constant.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23",
+        "E10"
+      ],
+      "notes": "Non-JSON numeric constant NaN is invalid RFC 8259 JSON and MUST be rejected during strict JSON parsing (Step 3, exit 4, INVALID_DESCRIPTOR)."
+    },
+    {
+      "id": "strict-unknown-format-malformed-json",
+      "file": "unknown-format-malformed-json.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23",
+        "C14",
+        "E10"
+      ],
+      "notes": "Declares format=\"f3.0\" but contains non-JSON numeric constant Infinity; strict JSON parsing (Step 3) MUST fail as invalid (exit 4, INVALID_DESCRIPTOR) BEFORE format dispatch (Step 4, never unsupported)."
     }
   ]
 }
