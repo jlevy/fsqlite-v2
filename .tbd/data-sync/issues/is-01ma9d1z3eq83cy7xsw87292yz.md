@@ -3,9 +3,9 @@ type: is
 id: is-01ma9d1z3eq83cy7xsw87292yz
 title: "Address PR #1 external reviews C (C1-C17) and D (D1-D8): tx guards, durable init intent, quiescent GC, and validation schemas"
 kind: task
-status: in_progress
+status: closed
 priority: 0
-version: 19
+version: 20
 spec_path: docs/project/specs/active/plan-2026-12-15-fsqlite-toolkit.md
 delegate: antigravity-4cb0c1b6@192.168.2.128
 labels: []
@@ -30,7 +30,12 @@ child_order_hints:
   - is-01ma9d24fatgfnrhywhe70t030
 hold: null
 hold_until: null
+review: null
 created_at: 2026-12-20T09:38:19.373Z
-updated_at: 2026-12-20T09:38:24.873Z
+updated_at: 2026-12-20T09:55:04.483Z
 started_at: 2026-12-20T09:38:19.852Z
+closed_at: 2026-12-20T09:55:04.482Z
+close_reason: "All Review C (C1-C17) and Review D (D1-D8) findings dispositioned at 2be5710 on PR #1 with green CI"
+resolution: null
+duplicate_of: null
 ---
