@@ -12,7 +12,7 @@ FLOWMARK_SPEC ?= flowmark-rs==0.4.0
 
 .PHONY: help check fix test lint typecheck format format-check \
 	docs-format docs-format-check check-docs conformance-check test-gates check-tbd permission-bits \
-	python-check python-fix ts-check ts-fix rust-check rust-fix rust-audit
+	python-check python-fix ts-check ts-fix rust-target-owner rust-check rust-fix rust-audit
 
 help:
 	@echo "make check              Full handoff gate (docs, conformance, gate tests, and all active language suites)"
@@ -114,10 +114,31 @@ ts-fix:
 		&& $(PNPM) --dir packages/typescript lint; \
 	fi
 
+# Guard against accidental shared CARGO_TARGET_DIR collisions across worktrees.
+rust-target-owner:
+	@set -e; \
+	if [ -f Cargo.toml ]; then \
+		tdir="$${CARGO_TARGET_DIR:-target}"; \
+		mkdir -p "$$tdir"; \
+		stamp="$$tdir/.fsqlite-target-owner"; \
+		owner="$$(pwd -P)"; \
+		if [ -f "$$stamp" ]; then \
+			existing="$$(cat "$$stamp")"; \
+			if [ "$$existing" != "$$owner" ]; then \
+				echo "error: Cargo target dir '$$tdir' belongs to '$$existing', not '$$owner'."; \
+				echo "       Use a per-worktree CARGO_TARGET_DIR or clean '$$tdir'."; \
+				exit 1; \
+			fi; \
+		else \
+			printf '%s\n' "$$owner" > "$$stamp"; \
+		fi; \
+	fi
+
 rust-check:
 	@set -e; \
 	if [ -f Cargo.toml ]; then \
 		$(MAKE) permission-bits \
+		&& $(MAKE) rust-target-owner \
 		&& $(CARGO) fmt --all -- --check \
 		&& $(CARGO) clippy --locked --workspace --all-targets --all-features -- -D warnings \
 		&& $(CARGO) test --locked --workspace --all-features; \

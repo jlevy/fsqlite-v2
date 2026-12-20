@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fsqlite-core",
+    "crates/fsqlite",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89.0"
+license = "MIT"
+authors = ["Joshua Levy"]
+repository = "https://github.com/jlevy/fsqlite-v2"
+keywords = ["sqlite", "database", "wal", "storage", "filesystem"]
+categories = ["database"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

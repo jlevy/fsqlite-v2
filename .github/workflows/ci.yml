@@ -50,5 +50,31 @@ jobs:
           node-version: '24'
       - name: Install TypeScript dependencies
         run: pnpm --dir packages/typescript install --frozen-lockfile
+      - name: Ensure Rust toolchain components
+        run: |
+          rustup toolchain install stable --component rustfmt --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
       - name: Run repository quality gate
         run: make check
+      - name: Verify Rust crate boundaries, features, and packaging
+        run: |
+          cargo check --locked --workspace --no-default-features
+          ! cargo tree --locked -p fsqlite-core --edges normal | grep -E '\b(clap|structopt|argh|pico-args)\b'
+          cargo package --locked --workspace --allow-dirty
+  rust-msrv:
+    name: Rust MSRV (1.89.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust MSRV 1.89.0
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          rustup default 1.89.0
+          rustc --version
+      - name: Check workspace against MSRV
+        run: cargo check --locked --workspace --all-features
