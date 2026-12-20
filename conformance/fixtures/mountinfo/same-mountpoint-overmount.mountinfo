@@ -1,0 +1,4 @@
+29 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+200 29 259:3 / /data rw,relatime shared:2 - ext4 /dev/nvme0n1p3 rw
+201 200 259:4 / /data/sub rw,relatime shared:3 - xfs /dev/nvme0n1p4 rw,attr2,inode64
+202 200 0:46 / /data rw,relatime shared:4 - nfs4 10.0.0.9:/exports/overmount rw,vers=4.1,rsize=1048576,wsize=1048576,hard,proto=tcp,lookupcache=pos

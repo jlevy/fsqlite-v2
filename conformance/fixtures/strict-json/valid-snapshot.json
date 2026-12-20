@@ -1,0 +1,9 @@
+{
+  "format": "f2.0",
+  "store_id": "7f3a9c10-6b4e-4d8a-9c2f-1a2b3c4d5e6f",
+  "engine": "snapshot",
+  "durability": "authoritative",
+  "blobs_mode": "none",
+  "app_id": 1179865420,
+  "created_at": "2026-12-15T23:00:00.000Z"
+}

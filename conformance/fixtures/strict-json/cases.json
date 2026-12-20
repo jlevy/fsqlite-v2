@@ -1,0 +1,431 @@
+{
+  "format_version": "f2.0",
+  "schema_version": 1,
+  "spec_reference": "docs/format-spec.md#strict-json-acceptance-rules",
+  "description": "Raw-byte fsqlite.json descriptor conformance vectors exercising strict UTF-8, byte caps, duplicate-key rejection, exact integer token encoding, forbidden cross-field combinations (cache + cas), format dispatch, and unknown-field rejection.",
+  "cases": [
+    {
+      "id": "strict-valid-wal",
+      "file": "valid-wal.json",
+      "descriptor_valid": true,
+      "requires_engine_baseline": true,
+      "expected_state": "healthy",
+      "expected_exit_code": 0,
+      "expected_error_code": null,
+      "expected_error_name": null,
+      "expected_error_details": null,
+      "spec_refs": [
+        "A23",
+        "C14"
+      ],
+      "notes": "Canonical f2.0 wal descriptor with authoritative durability, blobs_mode=none, and exact integer app_id 1179865420; healthy when paired with matching data.sqlite baseline."
+    },
+    {
+      "id": "strict-valid-snapshot",
+      "file": "valid-snapshot.json",
+      "descriptor_valid": true,
+      "requires_engine_baseline": true,
+      "expected_state": "healthy",
+      "expected_exit_code": 0,
+      "expected_error_code": null,
+      "expected_error_name": null,
+      "expected_error_details": null,
+      "spec_refs": [
+        "A23",
+        "C14"
+      ],
+      "notes": "Canonical f2.0 snapshot descriptor with authoritative durability and blobs_mode=none; healthy when paired with matching generation-1 commit and snapshot baseline."
+    },
+    {
+      "id": "strict-valid-wal-cas",
+      "file": "valid-wal-cas.json",
+      "descriptor_valid": true,
+      "requires_engine_baseline": true,
+      "expected_state": "healthy",
+      "expected_exit_code": 0,
+      "expected_error_code": null,
+      "expected_error_name": null,
+      "expected_error_details": null,
+      "spec_refs": [
+        "A5",
+        "A23",
+        "C14"
+      ],
+      "notes": "Canonical f2.0 wal descriptor with blobs_mode=cas; healthy when paired with matching data.sqlite carrying fsqlite_meta and fsqlite_blob_refs."
+    },
+    {
+      "id": "strict-duplicate-format-key",
+      "file": "duplicate-format-key.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23",
+        "C14"
+      ],
+      "notes": "Contains duplicate top-level format keys (\"format\":\"f3.0\" followed by \"format\":\"f2.0\"). Duplicate-key rejection (Step 3) runs BEFORE format dispatch (Step 4), so this MUST classify as invalid (exit 4), never unsupported and never healthy."
+    },
+    {
+      "id": "strict-decimal-app-id",
+      "file": "decimal-app-id.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "app_id encoded as decimal float token 1179865420.0; violates exact JSON integer token regex ^-?(0|[1-9][0-9]*)$."
+    },
+    {
+      "id": "strict-exponent-app-id",
+      "file": "exponent-app-id.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "app_id encoded with scientific notation 1.17986542e9; violates exact JSON integer token encoding."
+    },
+    {
+      "id": "strict-string-app-id",
+      "file": "string-app-id.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "app_id encoded as JSON string \"1179865420\"; implicit string-to-integer coercion is forbidden."
+    },
+    {
+      "id": "strict-wrong-app-id",
+      "file": "wrong-app-id.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "app_id is exact integer 12345 instead of required 1179865420 (0x4653514C)."
+    },
+    {
+      "id": "strict-boolean-app-id",
+      "file": "boolean-app-id.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "app_id encoded as JSON boolean true; booleans MUST NOT satisfy integer fields (guards Python isinstance(True, int) pitfall)."
+    },
+    {
+      "id": "strict-unknown-field",
+      "file": "unknown-field.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "Contains extra top-level key unexpected_key in an f2.0 descriptor; unknown keys MUST be rejected in f2.0."
+    },
+    {
+      "id": "strict-utf8-bom",
+      "file": "utf8-bom.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "Starts with raw UTF-8 byte order mark bytes 0xEF 0xBB 0xBF followed by valid f2.0 JSON; UTF-8 BOM MUST be rejected as invalid."
+    },
+    {
+      "id": "strict-oversized-65k",
+      "file": "oversized-65k.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "Syntactically valid f2.0 JSON padded with whitespace to 65537 bytes (1 byte over the 65536-byte descriptor cap); MUST be rejected before parsing as invalid."
+    },
+    {
+      "id": "strict-wrong-format-f3",
+      "file": "wrong-format-f3.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "unsupported",
+      "expected_exit_code": 4,
+      "expected_error_code": "UNSUPPORTED_FORMAT",
+      "expected_error_name": "UnsupportedFormatError",
+      "expected_error_details": {
+        "format": "f3.0"
+      },
+      "spec_refs": [
+        "A23",
+        "C14"
+      ],
+      "notes": "Valid duplicate-free JSON object declaring unknown future format \"f3.0\"; classifies immediately as unsupported (exit 4)."
+    },
+    {
+      "id": "strict-wrong-format-f3-extra-key",
+      "file": "wrong-format-f3-extra-key.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "unsupported",
+      "expected_exit_code": 4,
+      "expected_error_code": "UNSUPPORTED_FORMAT",
+      "expected_error_name": "UnsupportedFormatError",
+      "expected_error_details": {
+        "format": "f3.0"
+      },
+      "spec_refs": [
+        "A23",
+        "C14"
+      ],
+      "notes": "Valid duplicate-free JSON object with \"format\":\"f3.0\" and an extra future key; Step 4 format dispatch MUST classify immediately as unsupported rather than invalid."
+    },
+    {
+      "id": "strict-wrong-format-f1",
+      "file": "wrong-format-f1.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "unsupported",
+      "expected_exit_code": 4,
+      "expected_error_code": "UNSUPPORTED_FORMAT",
+      "expected_error_name": "UnsupportedFormatError",
+      "expected_error_details": {
+        "format": "f1.0"
+      },
+      "spec_refs": [
+        "A23",
+        "C14"
+      ],
+      "notes": "Valid duplicate-free JSON object declaring legacy format \"f1.0\"; classifies as unsupported (exit 4) with no silent upgrade."
+    },
+    {
+      "id": "strict-missing-format",
+      "file": "missing-format.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "Valid JSON object missing required format key; classifies as invalid (exit 4)."
+    },
+    {
+      "id": "strict-non-string-format",
+      "file": "non-string-format.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "Non-string integer format field (2); Step 4 classifies non-string format as invalid (exit 4), not unsupported."
+    },
+    {
+      "id": "strict-invalid-blobs-mode",
+      "file": "invalid-blobs-mode.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "blobs_mode=\"s3\" is not in allowed enum {\"none\", \"cache\", \"cas\", \"projection\"}."
+    },
+    {
+      "id": "strict-invalid-engine",
+      "file": "invalid-engine.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "engine=\"memory\" is not in allowed enum {\"wal\", \"snapshot\"}."
+    },
+    {
+      "id": "strict-invalid-durability",
+      "file": "invalid-durability.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "durability=\"ephemeral\" is not in allowed enum {\"authoritative\", \"cache\"}."
+    },
+    {
+      "id": "strict-invalid-store-id",
+      "file": "invalid-store-id.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "store_id contains uppercase hex and UUIDv1 version nibble; MUST match lowercase RFC 4122 UUIDv4 regex."
+    },
+    {
+      "id": "strict-invalid-timestamp-no-z",
+      "file": "invalid-timestamp-no-z.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "created_at uses +00:00 offset instead of required trailing Z UTC indicator."
+    },
+    {
+      "id": "strict-truncated",
+      "file": "truncated.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "Truncated mid-string JSON payload simulating crash/torn write; classifies as invalid (exit 4)."
+    },
+    {
+      "id": "strict-non-object-array",
+      "file": "non-object-array.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23"
+      ],
+      "notes": "Top-level JSON value is an array instead of an object; Step 3 classifies non-object roots as invalid (exit 4)."
+    },
+    {
+      "id": "strict-cache-with-cas",
+      "file": "cache-with-cas.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23",
+        "E12"
+      ],
+      "notes": "durability=\"cache\" paired with blobs_mode=\"cas\" is forbidden in f2.0 (E12); authoritative CasBlobs stores require durability=\"authoritative\", so on-disk descriptors combining cache + cas MUST classify as invalid (exit 4, INVALID_DESCRIPTOR)."
+    },
+    {
+      "id": "strict-nan-constant",
+      "file": "nan-constant.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23",
+        "E10"
+      ],
+      "notes": "Non-JSON numeric constant NaN is invalid RFC 8259 JSON and MUST be rejected during strict JSON parsing (Step 3, exit 4, INVALID_DESCRIPTOR)."
+    },
+    {
+      "id": "strict-unknown-format-malformed-json",
+      "file": "unknown-format-malformed-json.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23",
+        "C14",
+        "E10"
+      ],
+      "notes": "Declares format=\"f3.0\" but contains non-JSON numeric constant Infinity; strict JSON parsing (Step 3) MUST fail as invalid (exit 4, INVALID_DESCRIPTOR) BEFORE format dispatch (Step 4, never unsupported)."
+    }
+  ]
+}

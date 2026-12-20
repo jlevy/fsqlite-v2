@@ -282,6 +282,32 @@ class MakefileGateTests(unittest.TestCase):
             ),
         )
         _write_text(
+            self.workspace / "conformance" / "runner.py",
+            (
+                "import os, sys\n"
+                "log = os.environ.get('STUB_LOG')\n"
+                "if log:\n"
+                "    with open(log, 'a', encoding='utf-8') as f:\n"
+                "        f.write('conformance-runner ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+                "if os.environ.get('FAIL_CONFORMANCE_SELF_CHECK') == '1':\n"
+                "    raise SystemExit(1)\n"
+                "raise SystemExit(0)\n"
+            ),
+        )
+        _write_text(
+            self.workspace / "conformance" / "test_dummy_conformance.py",
+            (
+                "import os, unittest\n\n"
+                "class DummyConformanceTest(unittest.TestCase):\n"
+                "    def test_conformance_stub(self) -> None:\n"
+                "        log = os.environ.get('STUB_LOG')\n"
+                "        if log:\n"
+                "            with open(log, 'a', encoding='utf-8') as f:\n"
+                "                f.write('conformance-unittest\\n')\n"
+                "        self.assertNotEqual(os.environ.get('FAIL_CONFORMANCE_TESTS'), '1')\n"
+            ),
+        )
+        _write_text(
             self.workspace / "README.md",
             f"# Stub Repo\n\nMinimal valid document.\n\n{VALID_FOOTER}",
         )
@@ -457,14 +483,53 @@ class MakefileGateTests(unittest.TestCase):
         logged = self._logged_commands()
         self.assertFalse(any("lint" in cmd for cmd in logged), logged)
 
+    def test_conformance_check_passes_with_clean_stubs(self) -> None:
+        result = self._run_make("conformance-check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        logged = self._logged_commands()
+        self.assertEqual(logged, ["conformance-runner --self-check", "conformance-unittest"])
+
+    def test_conformance_check_fails_when_self_check_fails_and_unittest_would_pass(self) -> None:
+        result = self._run_make(
+            "conformance-check", extra_env={"FAIL_CONFORMANCE_SELF_CHECK": "1"}
+        )
+        self.assertNotEqual(result.returncode, 0, "conformance self-check failure was masked")
+        logged = self._logged_commands()
+        self.assertEqual(logged, ["conformance-runner --self-check"])
+
+    def test_conformance_check_fails_when_unittest_fails(self) -> None:
+        result = self._run_make(
+            "conformance-check", extra_env={"FAIL_CONFORMANCE_TESTS": "1"}
+        )
+        self.assertNotEqual(result.returncode, 0, "conformance unittest failure was masked")
+        logged = self._logged_commands()
+        self.assertEqual(logged, ["conformance-runner --self-check", "conformance-unittest"])
+
     def test_make_check_passes_with_clean_stubs(self) -> None:
         result = self._run_make("check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         logged = self._logged_commands()
         self.assertTrue(any(cmd.startswith("uvx ") for cmd in logged), logged)
+        self.assertIn("conformance-runner --self-check", logged)
+        self.assertIn("conformance-unittest", logged)
         self.assertTrue(any("pytest" in cmd for cmd in logged), logged)
         self.assertTrue(any(cmd.startswith("pnpm ") for cmd in logged), logged)
         self.assertTrue(any(cmd.startswith("cargo test ") for cmd in logged), logged)
+
+    def test_make_check_propagates_conformance_self_check_failure(self) -> None:
+        result = self._run_make("check", extra_env={"FAIL_CONFORMANCE_SELF_CHECK": "1"})
+        self.assertNotEqual(result.returncode, 0, "make check masked conformance self-check failure")
+        logged = self._logged_commands()
+        self.assertIn("conformance-runner --self-check", logged)
+        self.assertNotIn("conformance-unittest", logged)
+        self.assertFalse(any(cmd.startswith("cargo ") for cmd in logged), logged)
+
+    def test_make_check_propagates_conformance_unittest_failure(self) -> None:
+        result = self._run_make("check", extra_env={"FAIL_CONFORMANCE_TESTS": "1"})
+        self.assertNotEqual(result.returncode, 0, "make check masked conformance unittest failure")
+        logged = self._logged_commands()
+        self.assertIn("conformance-unittest", logged)
+        self.assertFalse(any(cmd.startswith("cargo ") for cmd in logged), logged)
 
     def test_make_check_propagates_rust_fmt_failure(self) -> None:
         result = self._run_make("check", extra_env={"FAIL_CARGO_SUBCMD": "fmt"})

@@ -1,0 +1,4 @@
+29 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+301 29 0:47 / /mnt/my\040shared\040dir rw,relatime shared:2 - nfs4 10.0.0.8:/exports/spaced rw,vers=4.1,hard,proto=tcp,lookupcache=pos
+302 29 259:5 / /mnt/tab\011mount rw,relatime shared:3 - ext4 /dev/nvme0n1p5 rw
+303 29 259:6 / /mnt/back\134slash rw,relatime shared:4 - xfs /dev/nvme0n1p6 rw

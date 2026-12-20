@@ -1,0 +1,575 @@
+{
+  "format_version": "f2.0",
+  "schema_version": 1,
+  "spec_reference": "docs/format-spec.md#mount-locality-persistence-separation-and-cache-relocation",
+  "description": "Linux /proc/self/mountinfo resolution, mount-ID lookup, persistence separation, and admission-matrix conformance cases.",
+  "statx_constants": {
+    "STATX_MNT_ID": {
+      "hex": "0x00001000",
+      "value": 4096,
+      "bits": 32,
+      "join_mountinfo_field_1": true,
+      "notes": "Matches field 1 (mount_id) of /proc/self/mountinfo directly."
+    },
+    "STATX_MNT_ID_UNIQUE": {
+      "hex": "0x00004000",
+      "value": 16384,
+      "bits": 64,
+      "join_mountinfo_field_1": false,
+      "notes": "For statmount(2) ONLY (Linux 6.8+). Implementations MUST NEVER join STATX_MNT_ID_UNIQUE against field 1 of /proc/self/mountinfo (C12)."
+    }
+  },
+  "cases": [
+    {
+      "id": "mountinfo-hidden-child-nfs-over-local",
+      "file": "hidden-child-nfs-over-local.mountinfo",
+      "target_path": "/mnt/sub/store",
+      "statx_mnt_id": 102,
+      "expected": {
+        "mount_id": 102,
+        "mount_point": "/mnt",
+        "fstype": "nfs4",
+        "classification": "persistent-shared",
+        "local_locks": false,
+        "persistent": true,
+        "admission": {
+          "wal+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "wal+cache": {
+            "action": "relocate",
+            "would_relocate_wal_cache": true
+          },
+          "snapshot+authoritative": {
+            "action": "allow_qualified",
+            "qualification_profile": "nfsv4.1-lookupcache-pos"
+          },
+          "snapshot+cache": {
+            "action": "allow_qualified",
+            "qualification_profile": "nfsv4.1-lookupcache-pos"
+          }
+        }
+      },
+      "spec_refs": [
+        "A16",
+        "C12"
+      ],
+      "notes": "Local ext4 child /mnt/sub (mount_id=101, parent_id=29) is shadowed by later NFSv4 over-mount at /mnt (mount_id=102, parent_id=29). Flat longest textual prefix matching WRONGLY returns ext4; tree traversal and STATX_MNT_ID MUST resolve /mnt/sub/store to nfs4.",
+      "expected_mount_id": 102,
+      "expected_fstype": "nfs4"
+    },
+    {
+      "id": "mountinfo-same-mountpoint-overmount-subpath",
+      "file": "same-mountpoint-overmount.mountinfo",
+      "target_path": "/data/sub/store",
+      "statx_mnt_id": 202,
+      "statx_mnt_id_unique_negative": 9223372036854776010,
+      "expected": {
+        "mount_id": 202,
+        "mount_point": "/data",
+        "fstype": "nfs4",
+        "classification": "persistent-shared",
+        "local_locks": false,
+        "persistent": true,
+        "must_not_join_unique_id_against_mountinfo": true,
+        "admission": {
+          "wal+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "wal+cache": {
+            "action": "relocate",
+            "would_relocate_wal_cache": true
+          },
+          "snapshot+authoritative": {
+            "action": "allow_qualified",
+            "qualification_profile": "nfsv4.1-lookupcache-pos"
+          },
+          "snapshot+cache": {
+            "action": "allow_qualified",
+            "qualification_profile": "nfsv4.1-lookupcache-pos"
+          }
+        }
+      },
+      "spec_refs": [
+        "A16",
+        "B8",
+        "C12"
+      ],
+      "notes": "Stacked over-mount at /data (mount_id=202) has parent_id=200 (the shadowed ext4 /data mount, not root 29). Option 2 tree traversal MUST first follow same-mountpoint child over-mounts (200 -> 202) BEFORE inspecting deeper submounts attached to 200 (mount_id=201 /data/sub xfs). Also tests STATX_MNT_ID field-1 lookup (202) and forbids joining 64-bit STATX_MNT_ID_UNIQUE against field 1.",
+      "expected_mount_id": 202,
+      "expected_fstype": "nfs4"
+    },
+    {
+      "id": "mountinfo-same-mountpoint-overmount-direct",
+      "file": "same-mountpoint-overmount.mountinfo",
+      "target_path": "/data/store",
+      "statx_mnt_id": 202,
+      "expected": {
+        "mount_id": 202,
+        "mount_point": "/data",
+        "fstype": "nfs4",
+        "classification": "persistent-shared",
+        "local_locks": false,
+        "persistent": true,
+        "admission": {
+          "wal+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "wal+cache": {
+            "action": "relocate",
+            "would_relocate_wal_cache": true
+          },
+          "snapshot+authoritative": {
+            "action": "allow_qualified",
+            "qualification_profile": "nfsv4.1-lookupcache-pos"
+          },
+          "snapshot+cache": {
+            "action": "allow_qualified",
+            "qualification_profile": "nfsv4.1-lookupcache-pos"
+          }
+        }
+      },
+      "spec_refs": [
+        "A16",
+        "B8",
+        "C12"
+      ],
+      "notes": "Direct path /data/store under stacked over-mount resolves to topmost mount_id=202 (nfs4), not shadowed mount_id=200 (ext4).",
+      "expected_mount_id": 202,
+      "expected_fstype": "nfs4"
+    },
+    {
+      "id": "mountinfo-octal-escaped-spaces",
+      "file": "octal-escaped-spaces.mountinfo",
+      "target_path": "/mnt/my shared dir/store",
+      "statx_mnt_id": 301,
+      "expected": {
+        "mount_id": 301,
+        "mount_point": "/mnt/my shared dir",
+        "fstype": "nfs4",
+        "classification": "persistent-shared",
+        "local_locks": false,
+        "persistent": true,
+        "admission": {
+          "wal+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "wal+cache": {
+            "action": "relocate",
+            "would_relocate_wal_cache": true
+          },
+          "snapshot+authoritative": {
+            "action": "allow_qualified",
+            "qualification_profile": "nfsv4.1-lookupcache-pos"
+          },
+          "snapshot+cache": {
+            "action": "allow_qualified",
+            "qualification_profile": "nfsv4.1-lookupcache-pos"
+          }
+        }
+      },
+      "spec_refs": [
+        "A16"
+      ],
+      "notes": "Unescapes \\040 octal space sequences in mountinfo field 5 (/mnt/my\\040shared\\040dir -> /mnt/my shared dir).",
+      "expected_mount_id": 301,
+      "expected_fstype": "nfs4"
+    },
+    {
+      "id": "mountinfo-octal-escaped-tab",
+      "file": "octal-escaped-spaces.mountinfo",
+      "target_path": "/mnt/tab\tmount/store",
+      "statx_mnt_id": 302,
+      "expected": {
+        "mount_id": 302,
+        "mount_point": "/mnt/tab\tmount",
+        "fstype": "ext4",
+        "classification": "local-disk",
+        "local_locks": true,
+        "persistent": true,
+        "admission": {
+          "wal+authoritative": {
+            "action": "allow"
+          },
+          "wal+cache": {
+            "action": "allow"
+          },
+          "snapshot+authoritative": {
+            "action": "allow"
+          },
+          "snapshot+cache": {
+            "action": "allow"
+          }
+        }
+      },
+      "spec_refs": [
+        "A16"
+      ],
+      "notes": "Unescapes \\011 octal tab sequence in mountinfo field 5 (/mnt/tab\\011mount -> /mnt/tab<TAB>mount).",
+      "expected_mount_id": 302,
+      "expected_fstype": "ext4"
+    },
+    {
+      "id": "mountinfo-octal-escaped-backslash",
+      "file": "octal-escaped-spaces.mountinfo",
+      "target_path": "/mnt/back\\slash/store",
+      "statx_mnt_id": 303,
+      "expected": {
+        "mount_id": 303,
+        "mount_point": "/mnt/back\\slash",
+        "fstype": "xfs",
+        "classification": "local-disk",
+        "local_locks": true,
+        "persistent": true,
+        "admission": {
+          "wal+authoritative": {
+            "action": "allow"
+          },
+          "wal+cache": {
+            "action": "allow"
+          },
+          "snapshot+authoritative": {
+            "action": "allow"
+          },
+          "snapshot+cache": {
+            "action": "allow"
+          }
+        }
+      },
+      "spec_refs": [
+        "A16"
+      ],
+      "notes": "Unescapes \\134 octal backslash sequence in mountinfo field 5.",
+      "expected_mount_id": 303,
+      "expected_fstype": "xfs"
+    },
+    {
+      "id": "mountinfo-tmpfs-volatile-local",
+      "file": "tmpfs-volatile-local.mountinfo",
+      "target_path": "/run/cache/store",
+      "statx_mnt_id": 401,
+      "expected": {
+        "mount_id": 401,
+        "mount_point": "/run/cache",
+        "fstype": "tmpfs",
+        "classification": "volatile-local",
+        "local_locks": true,
+        "persistent": false,
+        "admission": {
+          "wal+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "wal+cache": {
+            "action": "allow"
+          },
+          "snapshot+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "snapshot+cache": {
+            "action": "allow"
+          }
+        }
+      },
+      "spec_refs": [
+        "A16",
+        "C12"
+      ],
+      "notes": "tmpfs has local_locks=true, persistent=false: admitted ONLY for durability=\"cache\" and MUST fail closed with NonLocalMountError for durability=\"authoritative\" on BOTH wal and snapshot.",
+      "expected_mount_id": 401,
+      "expected_fstype": "tmpfs"
+    },
+    {
+      "id": "mountinfo-ramfs-volatile-local",
+      "file": "tmpfs-volatile-local.mountinfo",
+      "target_path": "/mnt/ram/store",
+      "statx_mnt_id": 402,
+      "expected": {
+        "mount_id": 402,
+        "mount_point": "/mnt/ram",
+        "fstype": "ramfs",
+        "classification": "volatile-local",
+        "local_locks": true,
+        "persistent": false,
+        "admission": {
+          "wal+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "wal+cache": {
+            "action": "allow"
+          },
+          "snapshot+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "snapshot+cache": {
+            "action": "allow"
+          }
+        }
+      },
+      "spec_refs": [
+        "A16",
+        "C12"
+      ],
+      "notes": "ramfs shares the identical volatile-local classification (local_locks=true, persistent=false).",
+      "expected_mount_id": 402,
+      "expected_fstype": "ramfs"
+    },
+    {
+      "id": "mountinfo-overlay-unverified",
+      "file": "overlay-unverified.mountinfo",
+      "target_path": "/var/lib/container/store",
+      "statx_mnt_id": 501,
+      "expected": {
+        "mount_id": 501,
+        "mount_point": "/var/lib/container",
+        "fstype": "overlay",
+        "classification": "unknown",
+        "local_locks": false,
+        "persistent": false,
+        "admission": {
+          "wal+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "wal+cache": {
+            "action": "relocate",
+            "would_relocate_wal_cache": true
+          },
+          "snapshot+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "snapshot+cache": {
+            "action": "refuse_unless_explicit",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          }
+        }
+      },
+      "spec_refs": [
+        "A16",
+        "B7"
+      ],
+      "notes": "Linux overlay without explicit verified local persistent upper backing MUST classify as unknown (local_locks=false, persistent=false) and fail closed.",
+      "expected_mount_id": 501,
+      "expected_fstype": "overlay"
+    },
+    {
+      "id": "mountinfo-fuse-sshfs-unverified",
+      "file": "overlay-unverified.mountinfo",
+      "target_path": "/mnt/remote/store",
+      "statx_mnt_id": 502,
+      "expected": {
+        "mount_id": 502,
+        "mount_point": "/mnt/remote",
+        "fstype": "fuse.sshfs",
+        "classification": "unknown",
+        "local_locks": false,
+        "persistent": false,
+        "admission": {
+          "wal+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "wal+cache": {
+            "action": "relocate",
+            "would_relocate_wal_cache": true
+          },
+          "snapshot+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "snapshot+cache": {
+            "action": "refuse_unless_explicit",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          }
+        }
+      },
+      "spec_refs": [
+        "A16",
+        "B7"
+      ],
+      "notes": "fuse.sshfs is unverified FUSE (local_locks=false, persistent=false) and fails closed.",
+      "expected_mount_id": 502,
+      "expected_fstype": "fuse.sshfs"
+    },
+    {
+      "id": "mountinfo-nfs4-shared",
+      "file": "nfs4-shared.mountinfo",
+      "target_path": "/mnt/nfs/project/store",
+      "statx_mnt_id": 601,
+      "expected": {
+        "mount_id": 601,
+        "mount_point": "/mnt/nfs",
+        "fstype": "nfs4",
+        "classification": "persistent-shared",
+        "local_locks": false,
+        "persistent": true,
+        "admission": {
+          "wal+authoritative": {
+            "action": "refuse",
+            "error_code": "NON_LOCAL_MOUNT",
+            "library_error": "NonLocalMountError",
+            "exit_code": 1
+          },
+          "wal+cache": {
+            "action": "relocate",
+            "would_relocate_wal_cache": true
+          },
+          "snapshot+authoritative": {
+            "action": "allow_qualified",
+            "qualification_profile": "nfsv4.1-lookupcache-pos"
+          },
+          "snapshot+cache": {
+            "action": "allow_qualified",
+            "qualification_profile": "nfsv4.1-lookupcache-pos"
+          }
+        }
+      },
+      "spec_refs": [
+        "A7",
+        "A16",
+        "C12"
+      ],
+      "notes": "NFSv4.1 shared mount (local_locks=false, persistent=true): wal+authoritative refused, wal+cache auto-relocates to verified local root, snapshot+authoritative allowed on qualified NFSv4.1 coherence profile.",
+      "expected_mount_id": 601,
+      "expected_fstype": "nfs4"
+    },
+    {
+      "id": "mountinfo-local-ext4-root",
+      "file": "local-ext4-xfs.mountinfo",
+      "target_path": "/var/app/store",
+      "statx_mnt_id": 29,
+      "expected": {
+        "mount_id": 29,
+        "mount_point": "/",
+        "fstype": "ext4",
+        "classification": "local-disk",
+        "local_locks": true,
+        "persistent": true,
+        "admission": {
+          "wal+authoritative": {
+            "action": "allow"
+          },
+          "wal+cache": {
+            "action": "allow"
+          },
+          "snapshot+authoritative": {
+            "action": "allow"
+          },
+          "snapshot+cache": {
+            "action": "allow"
+          }
+        }
+      },
+      "spec_refs": [
+        "A16"
+      ],
+      "notes": "Local ext4 disk (local_locks=true, persistent=true): all four engine/durability modes admitted.",
+      "expected_mount_id": 29,
+      "expected_fstype": "ext4"
+    },
+    {
+      "id": "mountinfo-local-xfs",
+      "file": "local-ext4-xfs.mountinfo",
+      "target_path": "/srv/data/store",
+      "statx_mnt_id": 701,
+      "expected": {
+        "mount_id": 701,
+        "mount_point": "/srv/data",
+        "fstype": "xfs",
+        "classification": "local-disk",
+        "local_locks": true,
+        "persistent": true,
+        "admission": {
+          "wal+authoritative": {
+            "action": "allow"
+          },
+          "wal+cache": {
+            "action": "allow"
+          },
+          "snapshot+authoritative": {
+            "action": "allow"
+          },
+          "snapshot+cache": {
+            "action": "allow"
+          }
+        }
+      },
+      "spec_refs": [
+        "A16"
+      ],
+      "notes": "Local XFS disk (local_locks=true, persistent=true): all four engine/durability modes admitted.",
+      "expected_mount_id": 701,
+      "expected_fstype": "xfs"
+    },
+    {
+      "id": "mountinfo-local-btrfs",
+      "file": "local-ext4-xfs.mountinfo",
+      "target_path": "/srv/btrfs/store",
+      "statx_mnt_id": 702,
+      "expected": {
+        "mount_id": 702,
+        "mount_point": "/srv/btrfs",
+        "fstype": "btrfs",
+        "classification": "local-disk",
+        "local_locks": true,
+        "persistent": true,
+        "admission": {
+          "wal+authoritative": {
+            "action": "allow"
+          },
+          "wal+cache": {
+            "action": "allow"
+          },
+          "snapshot+authoritative": {
+            "action": "allow"
+          },
+          "snapshot+cache": {
+            "action": "allow"
+          }
+        }
+      },
+      "spec_refs": [
+        "A16"
+      ],
+      "notes": "Local btrfs disk (local_locks=true, persistent=true): all four engine/durability modes admitted.",
+      "expected_mount_id": 702,
+      "expected_fstype": "btrfs"
+    }
+  ]
+}

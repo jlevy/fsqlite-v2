@@ -1,0 +1,3 @@
+29 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+501 29 0:51 / /var/lib/container rw,relatime shared:2 - overlay overlay rw,lowerdir=/var/lib/lower,upperdir=/var/lib/upper,workdir=/var/lib/work
+502 29 0:52 / /mnt/remote rw,nosuid,nodev,relatime shared:3 - fuse.sshfs user@host:/data rw,user_id=1000,group_id=1000

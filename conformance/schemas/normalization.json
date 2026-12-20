@@ -1,0 +1,305 @@
+{
+  "format_version": "f2.0",
+  "schema_version": 1,
+  "spec_reference": "docs/format-spec.md#golden-comparison-normalization-rules",
+  "description": "Deterministic structural validation and normalization rules applied before cross-language golden comparisons across Python, TypeScript, and Rust.",
+  "principles": [
+    "Validate every dynamic field structurally (type, bounds, regex) BEFORE replacing it with a deterministic placeholder.",
+    "Preserve intra-fixture UUID identity equality using positional placeholders (<UUID_1>, <UUID_2>, ...) when comparing correlated outputs, or <UUID> when positional correlation is disabled.",
+    "Never normalize normative control fields, error codes, error names, exit codes, descriptor enums, integer constants, or check verdicts."
+  ],
+  "rules": [
+    {
+      "id": "uuid-v4",
+      "order": 1,
+      "description": "Validate lowercase canonical RFC 4122 UUIDv4 strings and replace with deterministic placeholder.",
+      "target_fields": [
+        "descriptor.store_id",
+        "revision.epoch",
+        "error.details.attempt_id",
+        "locks[].token",
+        "store_id",
+        "attempt_id",
+        "epoch",
+        "token"
+      ],
+      "embedded_in_patterns": [
+        "snapshots/<12-digit>-<uuid>.sqlite",
+        "locks/owner-<uuid>.json",
+        "locks/.tmp-<uuid>/",
+        "blobs/.tmp-<uuid>",
+        "commits/.tmp-<uuid>.json"
+      ],
+      "validation_regex": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "placeholder": "<UUID>",
+      "positional_placeholder_template": "<UUID_{n}>",
+      "mode": "positional_identity",
+      "notes": "First distinct UUIDv4 seen in canonical key-traversal order maps to <UUID_1>, second to <UUID_2>, etc.; repeated occurrences of the same UUID map to the same token."
+    },
+    {
+      "id": "timestamp-utc",
+      "order": 2,
+      "description": "Validate strict RFC 3339 / ISO-8601 UTC timestamps ending in Z and replace with <TIMESTAMP>.",
+      "target_fields": [
+        "descriptor.created_at",
+        "created_at",
+        "heartbeat_at",
+        "applied_at",
+        "indexed_at"
+      ],
+      "validation_regex": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$",
+      "placeholder": "<TIMESTAMP>",
+      "mode": "fixed_placeholder"
+    },
+    {
+      "id": "store-paths",
+      "order": 3,
+      "description": "Normalize path separators to / and replace harness temp/store directory prefixes with <STORE_DIR> or <ROOT>.",
+      "target_fields": [
+        "path",
+        "effective_path",
+        "resolved_ancestor",
+        "relocation.effective_path",
+        "mount.mount_point",
+        "seal.dest"
+      ],
+      "separator_normalization": {
+        "from": "\\",
+        "to": "/"
+      },
+      "prefix_replacements": [
+        {
+          "source": "target_store_dir",
+          "placeholder": "<STORE_DIR>"
+        },
+        {
+          "source": "fixture_temp_root",
+          "placeholder": "<ROOT>"
+        }
+      ],
+      "preserve_literals": [
+        ":memory:"
+      ],
+      "mode": "prefix_replace",
+      "notes": "Replace longer resolved realpath prefixes before shorter symlinked aliases so /private/var/... and /var/... normalize cleanly."
+    },
+    {
+      "id": "sqlite-version",
+      "order": 4,
+      "description": "Validate semantic SQLite library version string and replace with <SQLITE_VERSION>.",
+      "target_fields": [
+        "sqlite_version"
+      ],
+      "validation_regex": "^\\d+\\.\\d+\\.\\d+([-.+][0-9A-Za-z.-]+)?$",
+      "placeholder": "<SQLITE_VERSION>",
+      "mode": "fixed_placeholder"
+    },
+    {
+      "id": "host-and-process-tokens",
+      "order": 5,
+      "description": "Validate OS host, process, boot session, namespace, start-time, and writer identifiers before replacing with typed placeholders.",
+      "fields": {
+        "host": {
+          "type": "string",
+          "min_length": 1,
+          "placeholder": "<HOST>"
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1,
+          "placeholder": "<PID>"
+        },
+        "boot_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "validation_regex": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "placeholder": "<BOOT_ID>",
+          "preserve_null": true
+        },
+        "pid_namespace": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "validation_regex": "^[0-9]+$",
+          "placeholder": "<PID_NS>",
+          "preserve_null": true
+        },
+        "pid_start": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "placeholder": "<PID_START>",
+          "preserve_null": true
+        },
+        "writer_id": {
+          "type": "string",
+          "min_length": 1,
+          "placeholder": "<WRITER_ID>"
+        }
+      },
+      "mode": "typed_field_placeholders",
+      "notes": "Do NOT replace pid_start_unit; it MUST remain exact (\"linux_jiffies\", \"darwin_epoch_us\", or null)."
+    },
+    {
+      "id": "relocation-hash",
+      "order": 6,
+      "description": "Validate 32-char lowercase hex relocation hash; normalize only when input path depends on a random temporary test root.",
+      "target_fields": [
+        "relocation.reloc_hash"
+      ],
+      "validation_regex": "^[0-9a-f]{32}$",
+      "placeholder": "<RELOC_HASH>",
+      "mode": "conditional_placeholder",
+      "notes": "When comparing against fixed canonical-path test vectors, assert exact SHA-256 prefix equality instead of normalizing."
+    },
+    {
+      "id": "variable-byte-and-duration-metrics",
+      "order": 7,
+      "description": "Validate non-negative integer runtime byte/page/duration metrics whose exact values vary slightly across SQLite builds or page allocations.",
+      "fields": {
+        "db_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "placeholder": "<BYTES>",
+          "preserve_null": true
+        },
+        "wal_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "placeholder": "<BYTES>",
+          "preserve_null": true
+        },
+        "bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "placeholder": "<BYTES>",
+          "preserve_null": true
+        },
+        "size_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "placeholder": "<BYTES>",
+          "preserve_null": true
+        },
+        "page_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "placeholder": "<PAGES>",
+          "preserve_null": true
+        },
+        "duration_ms": {
+          "type": [
+            "integer",
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "placeholder": "<DURATION_MS>",
+          "preserve_null": true
+        },
+        "elapsed_ms": {
+          "type": [
+            "integer",
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "placeholder": "<DURATION_MS>",
+          "preserve_null": true
+        }
+      },
+      "mode": "typed_field_placeholders",
+      "notes": "Never normalize exact byte counts when validating fixed raw-byte snapshot or CAS blob fixtures; apply only to dynamically generated SQLite databases."
+    },
+    {
+      "id": "error-message-and-diagnostics",
+      "order": 8,
+      "description": "Assert error.message is a non-empty string without requiring identical English wording or OS-specific strerror text.",
+      "target_fields": [
+        "error.message"
+      ],
+      "validation": {
+        "type": "string",
+        "min_trimmed_length": 1
+      },
+      "placeholder": "<ERROR_MESSAGE>",
+      "mode": "fixed_placeholder"
+    },
+    {
+      "id": "mount-resolution-method",
+      "order": 9,
+      "description": "Validate mount.resolution_method against the allowed normative enum set and replace with <RESOLUTION_METHOD> so runtimes using different compliant OS APIs (for example, macOS statfs vs. Node.js sbin_mount) compare deterministically (E11).",
+      "target_fields": [
+        "mount.resolution_method"
+      ],
+      "allowed_values": [
+        "statfs",
+        "sbin_mount",
+        "statx_mountinfo",
+        "statx_statmount",
+        "mountinfo_tree",
+        "unknown"
+      ],
+      "placeholder": "<RESOLUTION_METHOD>",
+      "mode": "enum_placeholder"
+    }
+  ],
+  "never_normalize_fields": [
+    "exit_code",
+    "ok",
+    "state",
+    "depth",
+    "relocated",
+    "sharing_scope",
+    "descriptor.format",
+    "descriptor.engine",
+    "descriptor.durability",
+    "descriptor.blobs_mode",
+    "descriptor.app_id",
+    "checks.verified_checksums",
+    "checks.verified_sqlite_integrity",
+    "checks.verified_blobs",
+    "checks.foreign_key_violations",
+    "checks.present_snapshots",
+    "checks.reclaimed_snapshots",
+    "error.code",
+    "error.name",
+    "error.details.format",
+    "error.details.version",
+    "mount.local_locks",
+    "mount.persistent",
+    "relocation.would_relocate_wal_cache",
+    "compact.checkpoint_complete",
+    "compact.vacuum_state",
+    "gc.dry_run",
+    "gc.quiescent",
+    "gc.retain",
+    "gc.deleted_snapshots",
+    "gc.deleted_orphans",
+    "gc.deleted_blobs",
+    "gc.deleted_staging",
+    "seal.export_scope",
+    "seal.has_external_blobs",
+    "pid_start_unit"
+  ]
+}

@@ -1,0 +1,3 @@
+29 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+401 29 0:31 / /run/cache rw,nosuid,nodev shared:2 - tmpfs tmpfs rw,size=524288k,mode=755
+402 29 0:32 / /mnt/ram rw,relatime shared:3 - ramfs ramfs rw
