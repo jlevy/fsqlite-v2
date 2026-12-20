@@ -169,14 +169,19 @@ All three implementations enforce five concrete safeguards:
    `write_retryable()` callback.
    Library code rejects concurrent cross-thread access on an active callback connection
    and blocks handle teardown until active callbacks finish.
-4. **Post-`fork()` handle rejection:** Every store handle records the creating process’s
-   `getpid()`. Before touching SQLite or closing descriptors, operations verify that
-   `getpid()` is unchanged and fail closed immediately on any handle inherited across
-   `fork()`.
+4. **Registry-level post-`fork()` rejection:** Both the process-wide connection registry
+   and every store handle record `creator_pid`. Every path-based entry point
+   (`recognize_store`, `validate_store`, `open_store`, `open_read_only_guest`) and every
+   handle method checks `creator_pid == os.getpid()` **before acquiring any inherited
+   registry lock/mutex or touching SQLite**, failing closed immediately with
+   `HandleOwnershipError` in a forked child without touching inherited connections or
+   blocking on inherited mutexes.
 5. **Multi-threaded and post-`fork()` regression coverage:** Every language test suite
    runs multi-threaded regression tests proving that concurrent status checks and
-   metadata reads never drop an active writer’s POSIX lock, plus a `fork()` test proving
-   inherited handles are rejected cleanly.
+   metadata reads never drop an active writer’s POSIX lock, plus a `fork()` test that
+   forks during an active parent transaction and verifies prompt `HandleOwnershipError`
+   refusal on path-based `recognize_store(path)`, new `open_store(path)`,
+   `open_read_only_guest(path)`, and inherited handle methods.
 
 ### Cross-Language `DirLock` Wire Units and Owner Identity
 
@@ -195,12 +200,18 @@ platform wire units:
   explicit wire unit (`"linux_jiffies"` from `/proc/<pid>/stat` field 22 after the last
   `')'` on Linux; `"darwin_epoch_us"` exact integer microseconds from Darwin
   `KERN_PROC_PID` `p_starttime` on macOS; both `null` if unavailable).
-- **Fail-closed comparison and filesystem-clock expiry:** Same-host dead-PID reclaim
-  requires matching `host`, matching non-null `boot_id`, matching non-null
-  `pid_namespace` on Linux, and matching `pid_start_unit` before evaluating `pid_start`
-  differences; missing or incomparable identity fields are treated as insufficient
-  evidence of death. Cross-host and fallback TTL expiration compares against the
-  filesystem clock (`fs_now`) rather than local host wall clock alone.
+- **Fail-closed comparison, post-rename sync recovery, and staging isolation:**
+  Same-host dead-PID reclaim requires matching `host`, matching non-null `boot_id`,
+  matching non-null `pid_namespace` on Linux, and matching `pid_start_unit` before
+  evaluating `pid_start` differences; missing or incomparable identity fields are
+  treated as insufficient evidence of death.
+  Cross-host and fallback TTL expiration compares against the filesystem clock
+  (`fs_now`) rather than local host wall clock alone.
+  If `sync_dir(locks/)` fails after `rename()`, acquisition reconciles ambiguous
+  publication by `token` and executes token-scoped release (`unlink` + `rmdir`) so a
+  live owner is never stranded.
+  Lock staging directories (`locks/.tmp-<token>/`) are left strictly to their owner
+  online and collected only under explicit `quiescent=True`.
 - **Shared golden vectors:** `conformance/` supplies nonzero-subsecond owner-identity
   golden vectors and tests live foreign-runtime lock contention before testing genuine
   PID reuse.
@@ -228,11 +239,10 @@ rules:
 ### Named Constants for Timing, Retries, and Retention
 
 Never embed unnamed numeric literals for concurrency or lifecycle thresholds inside
-engine logic.
-Define every timeout, retry backoff interval, jitter cap, reader lease TTL,
-GC grace window, WAL checkpoint size limit, and snapshot retention count as a named,
-documented constant in one dedicated constants module per language, matching the
-normative defaults in [format-spec.md](format-spec.md).
+engine logic. Define every timeout, retry backoff interval, jitter cap, `DirLock` TTL,
+`inbox/` replay-pruning window, WAL checkpoint size limit, and snapshot retention count
+as a named, documented constant in one dedicated constants module per language, matching
+the normative defaults in [format-spec.md](format-spec.md).
 
 ## Python Package Standards (`packages/python`)
 
@@ -353,15 +363,21 @@ exit-code pairs:
   (including duplicate `format` keys), reject non-integer numeric encodings (decimals
   such as `1179865420.0` or scientific exponents such as `1.17986542e9`) for integer
   fields like `app_id` and `version`, reject invalid UTF-8 or trailing bytes, enforce
-  exact byte caps (`<= 64 KiB` descriptors, `<= 16 KiB` manifests/leases/owner files),
-  and apply uniform unknown-field rules defined in [format-spec.md](format-spec.md).
-- **Canonical CLI flags and structured result/error schemas:** Every `--json` CLI
-  subcommand (`info`, `validate`, `stats`, `doctor`, `fsinspect`, `compact`, `gc`,
-  `seal`) shares identical flag spellings (including `validate [--deep] [--blobs]`),
-  `--json` result schemas (including `depth` and `checks` on `info`/`validate`,
-  `effective_path`/`sharing_scope` on `info`/`fsinspect`, and `has_external_blobs` on
-  `seal`), structured `--json` error envelopes, and process exit codes (`0`, `1`, `2`,
-  `3`, `4`).
+  exact byte caps (`<= 64 KiB` descriptors, `<= 16 KiB` manifests, `init.intent.json`,
+  and owner files), and apply uniform unknown-field rules defined in
+  [format-spec.md](format-spec.md).
+- **Canonical CLI flags and complete normalized envelopes across exits `0`-`4`:** Every
+  `--json` CLI subcommand (`info`, `validate`, `stats`, `doctor`, `fsinspect`,
+  `compact`, `gc`, `seal`) shares identical flag spellings (including all four
+  `validate [--deep] [--blobs]` combinations where `--blobs` requires `--deep` and
+  `blobs_mode == "cas"`, and `gc [--quiescent] [--dry-run] [--retain N]`), complete
+  normalized `--json` result and error envelopes across every exit code `0`-`4` (with
+  explicit `null` for unavailable fields such as `descriptor`, `checks`, or `error`),
+  mount-only `fsinspect` success (`exit 0`, zero writes, `store: null`) on empty or
+  non-existent paths, `depth` and `checks` on `info`/`validate`, `effective_path` and
+  `sharing_scope` (`"shared-local"`, `"process-private-disk"`, or `"process-memory"`) on
+  `info`/`fsinspect`, `has_external_blobs` on `seal`, and strict separation between
+  `IoError` (`exit 1`, including `SQLITE_IOERR`) and `corrupt` (`exit 3`).
 - **Deterministic normalization of nondeterministic fields:** Golden comparisons apply
   an explicit normalizer replacing generated UUIDs (`store_id`, `attempt_id`, `token`,
   `epoch`), RFC 3339 timestamps, live PIDs, hostnames, absolute paths, and OS-specific
@@ -378,32 +394,58 @@ Declarative JSON test cases, raw-byte fixtures, and pre-built store trees exerci
 
 - All six store recognition states (`not-a-store`, `invalid`, `unsupported`, `corrupt`,
   `in-flight`, `healthy`) across structural `recognize()` and deep `validate(deep=True)`
+  with complete normalized JSON envelopes across exits `0`-`4`, `IoError` (`exit 1`) vs.
+  `corrupt` (`exit 3`), all four `--deep`/`--blobs` flag combinations, permanent
+  `commits/1..H` + HEAD + still-present `< H` verification, always validating
+  `fsqlite_blob_refs` structure and targets under `--deep` when `blobs_mode == "cas"`,
+  and mount-only `fsinspect` (`exit 0`, `store: null`, zero writes)
 - `fsqlite.json` strict JSON parsing, duplicate-key rejection, integer-encoding
-  rejection, `blobs_mode` persistence, unknown-field handling, and forward-compatibility
-  refusal
+  rejection, `blobs_mode` persistence, unknown-field handling, forward-compatibility
+  refusal, immutable create-only `init.intent.json` (independent of `locks/init.lock/`),
+  generation-1 receipt-first `EEXIST` reconciliation, and `sync_dir(commits/)` /
+  `sync_dir(<store_dir>)` adoption barriers
 - `PRAGMA application_id`, `fsqlite_meta(store_id)` binding, SQLite `>= 3.51.3`
-  admission, and per-transaction `user_version <= handle.schema_version` /
-  `NewerSchemaError` enforcement
-- `snapshot` irrevocable `link(2)` CAS publication (`attempt_id` reconciliation,
-  `CommitOutcomeUnknownError`), gap-free commit receipts, `read()` vs.
-  `read_latest()`, empty-listing probes, pin-then-revalidate leases, and `fs_now`
-  retirement-time GC
+  admission, per-transaction `user_version <= handle.schema_version` /
+  `NewerSchemaError` enforcement, guarded `Tx` (`!sqlite3_get_autocommit`,
+  `TransactionAbortedError` after `INSERT OR ROLLBACK` or `RAISE(ROLLBACK)`), read-only
+  `ReadTx` (`PRAGMA query_only = ON`, `ReadOnlyTransactionError` rejecting DML/DDL in
+  `read()`), and `cached_projection` vacuum-invariant columns plus persisted
+  `vacuum_state` (`0`/`1`) bypassing cache fills/reuse after a mid-`VACUUM` crash
+- Linux `STATX_MNT_ID` (for `/proc/self/mountinfo` field 1) vs.
+  `STATX_MNT_ID_UNIQUE` (strictly for `statmount(2)`) mount resolution, plus fail-closed
+  rejected cache roots with explicit `allow_private_fallback=True`
+  (`"process-private-disk"`, never `"shared-local"`) and `allow_memory_fallback=True`
+  (`"process-memory"`)
+- `snapshot` base-copy SHA-256 verification against `parent_receipt.sha256` before user
+  code (including reflinks), irrevocable `link(2)` CAS publication (`attempt_id`
+  reconciliation, `CommitOutcomeUnknownError`), permanent gap-free `commits/1..H`
+  receipts from generation 1, 100% read-only `read()` / `read_latest()` with zero lease
+  files (`leases/` reserved), empty-listing probes, explicit `quiescent=True` GC (bare
+  `gc()` never assumes quiescence; `sync_dir(commits/)` + HEAD checksum verification
+  before deleting `< H`), and `inbox/` durable `sync_dir(commits/)` before post-commit
+  and fast-path unlink + `sync_dir(inbox/)` + replay-window pruning
 - `blobs` verification for separated `blobs/cas/` and `blobs/cache/`,
-  `ProjectionManifest` pre/post `stat` stability retries, `CasBlobs` dual-path
-  durability and cross-language `fsqlite_blob_refs` GC (live hash, orphan, and malformed
-  registry causing zero deletions), and database-only `seal()` `has_external_blobs`
-  reporting
-- Advisory `DirLock` atomic rename/release, canonical wire units (`boot_id`,
-  `pid_namespace`, `pid_start` + `pid_start_unit`), nonzero-subsecond golden vectors,
-  live foreign-runtime contention, and `fs_now` TTL expiry
+  `ProjectionManifest` pre/post `stat` stability retries plus `racy = 1` persistence and
+  delayed-scan re-hashing, `CasBlobs` dual-path durability, protected-DB verification
+  before marking, explicit `quiescent=True` GC via `fsqlite_blob_refs` (live hash,
+  orphan, and malformed registry causing zero deletions; online `wal` `CasBlobs` GC
+  deferred out of `f2.0`), and database-only `seal()` `has_external_blobs` reporting
+- Advisory `DirLock` atomic rename/release, post-rename `sync_dir(locks/)` token
+  reconciliation and release, quiescent-only collection of abandoned `locks/.tmp-*`,
+  canonical wire units (`boot_id`, `pid_namespace`, `pid_start` + `pid_start_unit`),
+  nonzero-subsecond golden vectors, live foreign-runtime contention, and `fs_now` TTL
+  expiry
 
 ### Portable CLI Exit-Code Goldens
 
-Golden tests verify human-readable output structure, `--json` result and error schemas,
-canonical CLI flags (including `validate [--deep] [--blobs]`), and exact process exit
-codes for every `--json` CLI subcommand (`info`, `validate`, `stats`, `doctor`,
-`fsinspect`, `compact`, `gc`, `seal`) across Python, TypeScript, and Rust using the
-shared normalization contract above.
+Golden tests verify human-readable output structure, complete normalized `--json`
+envelopes across every exit code `0`-`4` (explicit `null` for unavailable fields),
+canonical CLI flags (including all four `validate [--deep] [--blobs]` combinations and
+`gc [--quiescent] [--dry-run] [--retain N]`), mount-only `fsinspect` (`exit 0`,
+`store: null`, zero writes), bare `gc` dry-run / `QuiescenceRequiredError` refusal, and
+exact process exit codes for every `--json` CLI subcommand (`info`, `validate`, `stats`,
+`doctor`, `fsinspect`, `compact`, `gc`, `seal`) across Python, TypeScript, and Rust
+using the shared normalization contract above.
 
 ### Cross-Language Interoperability Matrix
 
@@ -412,42 +454,64 @@ Automated matrix tests verify full pairwise interoperability (`Python <-> TypeSc
 
 1. Create and populate a `wal` store (with FTS5, triggers, and `CasBlobs` registered in
    `fsqlite_blob_refs`) in Runtime A; after Runtime A exits, open, query, validate
-   (`--deep --blobs`), compact, garbage-collect (`--quiescent` with one live hash, one
-   orphan, and a malformed-registry zero-deletion negative check), and seal it in
-   Runtime B.
+   (`--deep` and `--deep --blobs`), compact, garbage-collect (`--quiescent` with one
+   live hash, one orphan, and a malformed-registry zero-deletion negative check), and
+   seal it in Runtime B.
 2. Publish multiple `snapshot` generations (and `inbox/` batches) from Runtime A and
-   Runtime B concurrently; validate gap-free commit receipts, pin-then-revalidate reader
-   leases, and retirement-time GC results from Runtime C.
+   Runtime B concurrently; validate permanent gap-free `commits/1..H` receipts, 100%
+   read-only reads (zero lease files), and quiescent GC (`--quiescent`) results from
+   Runtime C.
 3. Contend on advisory `DirLock` between a live Runtime A holder and Runtime B contender
    before exercising genuine dead-PID reclamation.
-4. Verify identical exit codes and normalized structured JSON output from
-   `fsqlite info`, `fsqlite validate`, and `fsqlite stats` across all three CLIs on the
-   same directory.
+4. Verify identical exit codes and complete normalized structured JSON envelopes from
+   `fsqlite info`, `fsqlite validate`, `fsqlite stats`, and `fsqlite fsinspect` across
+   all three CLIs on the same directory.
 
 ### Negative Probes and Crash-Point Injection
 
 Parity tests explicitly exercise failure paths rather than happy paths alone:
 
-- **Malformed and partial state:** Corrupt `fsqlite.json` (including duplicate keys and
-  float-encoded `app_id`), truncated snapshot SQLite files, incomplete
-  `locks/init.lock/` initialization crashes, orphaned staging files, dangling `inbox/`
-  envelopes, and stale advisory `DirLock` directories (distinguishing provably dead
-  same-host PIDs from live PIDs, foreign PID namespaces, and foreign-host PIDs).
+- **Malformed, tampered, and partial state:** Corrupt `fsqlite.json` (including
+  duplicate keys and float-encoded `app_id`), truncated or silently single-byte-altered
+  snapshot SQLite files (rejected before write callbacks and before `CasBlobs` marking),
+  double-crash initialization recovery preserving immutable `init.intent.json` and
+  reconciling generation-1 `EEXIST` retries without deleting a winning payload,
+  `SQLITE_IOERR` during `quick_check` returning `IoError` (`exit 1`) rather than
+  `corrupt` (`exit 3`), invalid `--blobs` flag combinations (`--blobs` without `--deep`
+  or on non-CAS stores), orphaned staging files, dangling `inbox/` envelopes, and stale
+  advisory `DirLock` directories (distinguishing provably dead same-host PIDs from live
+  PIDs, foreign PID namespaces, and foreign-host PIDs, while leaving `locks/.tmp-*`
+  untouched online).
+- **Transaction guard, mid-`VACUUM` crash, and post-`fork()` regressions:** Caught
+  `INSERT OR ROLLBACK` and trigger `RAISE(ROLLBACK)` followed by another statement
+  inside `write()` asserting `TransactionAbortedError` and zero committed changes;
+  DML/DDL inside `read()` asserting `ReadOnlyTransactionError` and unchanged rows and
+  revision; crash mid-`VACUUM` leaving `vacuum_state = 1` asserting `cached_projection`
+  bypass; and `fork()` during a parent transaction asserting prompt
+  `HandleOwnershipError` on path-based `recognize_store`, `open_store`, and
+  `open_read_only_guest`.
 - **Permission failures (`EACCES`) and guest reads:** Mode-000 directories and read-only
   store directories verifying `EACCES` propagation (`exit 1`) and confirming
   `read_only_guest()` either uses SQLite-coordinated reads or fails closed with
   `GuestReadRequiresExportError` without mutating the store, guarded by
   `make permission-bits`.
 - **Commit-boundary fault injection and `SIGKILL` stress:** Inject failures before,
-  during, and after `rename(2)` / `link(2)` publication (including lost `link` replies,
-  unreadable destinations, and post-link sync failures raising
-  `CommitOutcomeUnknownError`), test single-invocation `write()` vs.
+  during, and after `rename(2)` / `link(2)` publication (including lost `link` replies
+  on generation 1 and later generations, unreadable destinations, post-link sync
+  failures raising `CommitOutcomeUnknownError`, one-shot `DirLock` post-rename
+  `sync_dir(locks/)` errors verifying token-scoped release while the process stays
+  alive, and all three `C1` durable-receipt-before-cleanup crash cuts across `inbox/`
+  post-commit/fast-path unlink, `retain=1` GC, and `fsqlite_inbox_applied` pruning),
+  test single-invocation `write()` vs.
   `write_retryable()` post-callback conflicts, inject initial `EIO` vs.
   `{ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY}` on durability barriers, and run multi-process
   `os._exit()` / `SIGKILL` loops asserting zero wedged locks, zero torn reads, and clean
   recovery on the next open.
 - **Explicit network-mount test separation:** Local CI runs single-host POSIX,
-  hidden-child Linux mount-topology, and simulated-mount detection tests.
+  hidden-child Linux mount-topology (comparing `STATX_MNT_ID` against `mountinfo` field
+  1 and `STATX_MNT_ID_UNIQUE` against `statmount(2)`), two-process rejected-cache-root
+  relocation checks (`allow_private_fallback=True` vs.
+  fail-closed default), and simulated-mount detection tests.
   Real cross-host NFSv4.1 behavior is validated in a dedicated opt-in two-host harness
   documented alongside `conformance/` so local results are never misreported as
   cross-host proof, and passing NFSv4.1 tests qualify only that tested coherence profile
