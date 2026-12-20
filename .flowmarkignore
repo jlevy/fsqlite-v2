@@ -5,6 +5,9 @@ AGENTS.md
 .codex/
 .tbd/
 .venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
 node_modules/
 target/
 dist/

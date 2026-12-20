@@ -31,5 +31,7 @@ jobs:
         with:
           version: '0.13.5'
           enable-cache: false
+      - name: Sync Python environment
+        run: uv sync --directory packages/python --frozen
       - name: Run repository quality gate
         run: make check

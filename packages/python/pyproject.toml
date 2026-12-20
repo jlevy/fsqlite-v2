@@ -1,0 +1,70 @@
+[project]
+name = "fsqlite"
+version = "0.1.0"
+description = "Server-free, flock-free SQLite and hybrid blob store toolkit (f2.0)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "Joshua Levy" }]
+keywords = ["sqlite", "database", "wal", "storage", "filesystem", "blobs"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/jlevy/fsqlite-v2"
+Repository = "https://github.com/jlevy/fsqlite-v2"
+
+[project.scripts]
+fsqlite = "fsqlite.cli:main"
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.30.0",
+    "pytest>=8.3.0",
+    "ruff>=0.11.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.8.0,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "fsqlite"
+module-root = "src"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "W", "N", "C4", "PIE", "PT", "RET"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.basedpyright]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+include = ["src", "tests"]
+reportMissingTypeStubs = false
+reportUnknownMemberType = false
+reportUnknownVariableType = false
+reportUnknownArgumentType = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra"]
