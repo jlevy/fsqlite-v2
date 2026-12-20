@@ -1539,7 +1539,8 @@ describe("InboxCoalescer (appendEnvelope, drainInbox, pruneApplied)", () => {
           frac: 1.5,
         });
         const rawText = fs.readFileSync(okEnv.path, "utf8");
-        assert.ok(!rawText.includes("-0"));
+        assert.ok(rawText.includes('"negZero":0'));
+        assert.ok(!rawText.includes('"negZero":-0'));
 
         // E10: Rejects 9007199254740991.5 (rounds to 2^53), 2^53, NaN, Infinity
         assert.throws(
