@@ -44,6 +44,9 @@ APP_ID = 1179865420  # 0x4653514C ("FSQL")
 DESCRIPTOR_MAX_BYTES = 65536  # 64 KiB
 MANIFEST_MAX_BYTES = 16384  # 16 KiB
 INBOX_MAX_BYTES = 1048576  # 1 MiB
+SAFE_INT_MIN = -9007199254740991  # -(2^53 - 1) (E10)
+SAFE_INT_MAX = 9007199254740991  # +(2^53 - 1) (E10)
+REQUIRED_REVIEW_E_REFS: frozenset[str] = frozenset(f"E{i}" for i in range(1, 15))
 
 REQUIRED_EXIT_CODES: frozenset[int] = frozenset({0, 1, 2, 3, 4})
 
@@ -159,6 +162,16 @@ VALID_BLOBS_MODES: frozenset[str] = frozenset({"none", "cache", "cas", "projecti
 VALID_SHARING_SCOPES: frozenset[str] = frozenset(
     {"shared-local", "process-private-disk", "process-memory"}
 )
+VALID_RESOLUTION_METHODS: frozenset[str] = frozenset(
+    {
+        "statfs",
+        "sbin_mount",
+        "statx_mountinfo",
+        "statx_statmount",
+        "mountinfo_tree",
+        "unknown",
+    }
+)
 VALID_PID_START_UNITS: frozenset[str] = frozenset({"linux_jiffies", "darwin_epoch_us"})
 VALID_SUITES: tuple[str, ...] = ("strict-json", "recognition", "fsinspect", "cli", "all")
 
@@ -232,7 +245,6 @@ DEFAULT_UUID_FIELDS: frozenset[str] = frozenset(
         "revision.epoch",
         "error.details.attempt_id",
         "locks[].token",
-        "store.descriptor.store_id",
         "store_id",
         "attempt_id",
         "epoch",
@@ -243,7 +255,6 @@ DEFAULT_UUID_FIELDS: frozenset[str] = frozenset(
 DEFAULT_TIMESTAMP_FIELDS: frozenset[str] = frozenset(
     {
         "descriptor.created_at",
-        "store.descriptor.created_at",
         "created_at",
         "heartbeat_at",
         "applied_at",
@@ -715,6 +726,9 @@ def _extract_normalization_config(
         "reloc_hash_placeholder": "<RELOC_HASH>",
         "error_message_fields": {"error.message"},
         "error_message_placeholder": "<ERROR_MESSAGE>",
+        "resolution_method_fields": {"mount.resolution_method"},
+        "resolution_method_allowed": set(VALID_RESOLUTION_METHODS),
+        "resolution_method_placeholder": "<RESOLUTION_METHOD>",
         "host_process_fields": {
             "host": {"type": "string", "min_length": 1, "placeholder": "<HOST>"},
             "pid": {"type": "integer", "minimum": 1, "placeholder": "<PID>"},
@@ -837,6 +851,17 @@ def _extract_normalization_config(
                 config["error_message_fields"] = {str(x) for x in rule["target_fields"]}
             if isinstance(rule.get("placeholder"), str):
                 config["error_message_placeholder"] = rule["placeholder"]
+        elif rid == "mount-resolution-method":
+            if isinstance(rule.get("target_fields"), list):
+                config["resolution_method_fields"] = {
+                    str(x) for x in rule["target_fields"]
+                }
+            if isinstance(rule.get("allowed_values"), list):
+                config["resolution_method_allowed"] = {
+                    str(x) for x in rule["allowed_values"]
+                }
+            if isinstance(rule.get("placeholder"), str):
+                config["resolution_method_placeholder"] = rule["placeholder"]
 
     return config
 
@@ -1065,6 +1090,17 @@ def normalize_value(
             if normalize_metrics:
                 return str(fspec["placeholder"])
             return node
+
+        # Rule 9: Mount resolution method (validate against normative enum before normalizing, E11)
+        if _path_matches(dotted_path, key, cfg["resolution_method_fields"]):
+            if not isinstance(node, str) or node not in cfg["resolution_method_allowed"]:
+                if strict_validation:
+                    raise NormalizationError(
+                        f"{dotted_path}: invalid mount.resolution_method {node!r}; "
+                        f"expected one of {sorted(cfg['resolution_method_allowed'])}"
+                    )
+                return node
+            return str(cfg["resolution_method_placeholder"])
 
         # Fallback for generic string fields: normalize temp root prefixes & embedded UUIDs.
         if isinstance(node, str):
@@ -1351,7 +1387,7 @@ def _validate_cli_envelopes(
         else:
             errors.append("cli-envelopes.json: missing store_command_base_envelope.state_matrix")
 
-    # Validate all 6 checks keys.
+    # Validate all 6 checks keys and mount.resolution_method enum (E11).
     shared = envelopes.get("shared_objects")
     checks_obj = shared.get("checks") if isinstance(shared, Mapping) else None
     checks_keys = set(
@@ -1368,13 +1404,25 @@ def _validate_cli_envelopes(
         errors.append(
             f"cli-envelopes.json: checks schema missing keys {missing_checks}"
         )
+    mount_obj = shared.get("mount") if isinstance(shared, Mapping) else None
+    res_field = (
+        mount_obj.get("fields", {}).get("resolution_method")
+        if isinstance(mount_obj, Mapping) and isinstance(mount_obj.get("fields"), Mapping)
+        else None
+    )
+    res_enum = res_field.get("enum") if isinstance(res_field, Mapping) else None
+    if not isinstance(res_enum, list) or set(res_enum) != set(VALID_RESOLUTION_METHODS):
+        errors.append(
+            "cli-envelopes.json: shared_objects.mount.fields.resolution_method.enum "
+            f"must equal {sorted(VALID_RESOLUTION_METHODS)}, got {res_enum!r}"
+        )
 
-    # Validate commands section (info, validate, fsinspect, etc.).
+    # Validate commands section (info, validate, fsinspect, gc, etc.).
     commands = envelopes.get("commands")
     if not isinstance(commands, Mapping):
         errors.append("cli-envelopes.json: missing commands section")
     else:
-        for req_cmd in ("info", "validate", "fsinspect"):
+        for req_cmd in ("info", "validate", "fsinspect", "gc"):
             if req_cmd not in commands:
                 errors.append(f"cli-envelopes.json: missing command schema {req_cmd!r}")
         fsinspect_spec = commands.get("fsinspect")
@@ -1385,6 +1433,26 @@ def _validate_cli_envelopes(
                 errors.append(
                     f"cli-envelopes.json: fsinspect missing required keys {missing_fs}"
                 )
+            fs_fields = fsinspect_spec.get("field_types")
+            store_field = (
+                fs_fields.get("store") if isinstance(fs_fields, Mapping) else None
+            )
+            if not (
+                isinstance(store_field, Mapping)
+                and store_field.get("type") == "null"
+                and "const" in store_field
+                and store_field.get("const") is None
+            ):
+                errors.append(
+                    "cli-envelopes.json: fsinspect.field_types.store must enforce type='null', const=null (E11)"
+                )
+            fs_outcomes = fsinspect_spec.get("outcomes")
+            if isinstance(fs_outcomes, Mapping):
+                for oname, ospec in fs_outcomes.items():
+                    if isinstance(ospec, Mapping) and ospec.get("store") is not None:
+                        errors.append(
+                            f"cli-envelopes.json: fsinspect.outcomes.{oname}.store must be null (E11 strictly mount-only)"
+                        )
         validate_spec = commands.get("validate")
         if isinstance(validate_spec, Mapping):
             combos = validate_spec.get("flag_combinations")
@@ -1392,6 +1460,65 @@ def _validate_cli_envelopes(
                 errors.append(
                     "cli-envelopes.json: validate must document all 4 (deep, blobs) flag combinations"
                 )
+        gc_spec = commands.get("gc")
+        if isinstance(gc_spec, Mapping):
+            flag_modes = gc_spec.get("flag_modes")
+            if not isinstance(flag_modes, list):
+                errors.append("cli-envelopes.json: gc.flag_modes must be a list")
+            else:
+                modes_by_flags = {
+                    tuple(m.get("flags") or []): m
+                    for m in flag_modes
+                    if isinstance(m, Mapping)
+                }
+                for preview_flags in (
+                    (),
+                    ("--dry-run",),
+                    ("--quiescent",),
+                    ("--dry-run", "--quiescent"),
+                ):
+                    m = modes_by_flags.get(preview_flags)
+                    if (
+                        m is None
+                        or m.get("effective_dry_run") is not True
+                        or m.get("deletions_allowed") is not False
+                        or m.get("expected_exit_code") != 0
+                    ):
+                        errors.append(
+                            f"cli-envelopes.json: gc.flag_modes missing preview entry for flags {list(preview_flags)} (E7)"
+                        )
+                apply_only = modes_by_flags.get(("--apply",))
+                if (
+                    apply_only is None
+                    or apply_only.get("deletions_allowed") is not False
+                    or apply_only.get("expected_exit_code") != 1
+                    or (apply_only.get("expected_error") or {}).get("code")
+                    != "QUIESCENCE_REQUIRED"
+                ):
+                    errors.append(
+                        "cli-envelopes.json: gc --apply alone must require QuiescenceRequiredError (E7)"
+                    )
+                apply_quiescent = modes_by_flags.get(("--apply", "--quiescent"))
+                if (
+                    apply_quiescent is None
+                    or apply_quiescent.get("effective_dry_run") is not False
+                    or apply_quiescent.get("effective_quiescent") is not True
+                    or apply_quiescent.get("deletions_allowed") is not True
+                ):
+                    errors.append(
+                        "cli-envelopes.json: gc --apply --quiescent must be the destructive deletion mode (E7)"
+                    )
+                dry_apply = modes_by_flags.get(("--dry-run", "--apply"))
+                if (
+                    dry_apply is None
+                    or dry_apply.get("deletions_allowed") is not False
+                    or dry_apply.get("expected_exit_code") != 1
+                    or (dry_apply.get("expected_error") or {}).get("code")
+                    != "INVALID_ARGUMENT"
+                ):
+                    errors.append(
+                        "cli-envelopes.json: gc --dry-run --apply must fail with InvalidArgumentError (E7)"
+                    )
 
     # Validate every embedded regex in cli-envelopes.json compiles cleanly.
     for rpath, pattern in _collect_regex_strings(envelopes, "cli-envelopes"):
@@ -1574,6 +1701,42 @@ def _validate_strict_json_fixtures(
             errors.append(
                 f"strict-json: {exp_path.name} does not contain an exponent/scientific numeric token for app_id"
             )
+
+    # Forensic Check 6 (E12): cache-with-cas.json pairs durability="cache" with blobs_mode="cas"
+    # and expects invalid (exit 4, INVALID_DESCRIPTOR).
+    cache_cas_path = _find_named_fixture("cache-with-cas.json")
+    if cache_cas_path is None:
+        errors.append("strict-json: required fixture 'cache-with-cas.json' not found (E12)")
+    else:
+        try:
+            cache_cas_obj = load_json_strict(cache_cas_path)
+            if not (
+                isinstance(cache_cas_obj, dict)
+                and cache_cas_obj.get("durability") == "cache"
+                and cache_cas_obj.get("blobs_mode") == "cas"
+            ):
+                errors.append(
+                    f"strict-json: {cache_cas_path.name} must set durability='cache' and blobs_mode='cas' (E12)"
+                )
+        except ConformanceError as exc:
+            errors.append(f"strict-json: {cache_cas_path.name}: {exc}")
+        matching_cases = [
+            c for c in cases if str(c.get("file") or "") == "cache-with-cas.json"
+        ]
+        if not matching_cases:
+            errors.append(
+                "strict-json/cases.json: missing case referencing 'cache-with-cas.json' (E12)"
+            )
+        else:
+            mc = matching_cases[0]
+            if (
+                mc.get("expected_state") != "invalid"
+                or mc.get("expected_exit_code") != 4
+                or mc.get("expected_error_code") != "INVALID_DESCRIPTOR"
+            ):
+                errors.append(
+                    "strict-json/cases.json: cache-with-cas.json must expect invalid / exit 4 / INVALID_DESCRIPTOR (E12)"
+                )
 
     return len(cases)
 
@@ -2016,11 +2179,18 @@ def _validate_schedules_fixtures(
                 categories_by_num[cat["number"]] = str(cat.get("name", ""))
 
     seen_ids: set[str] = set()
+    observed_spec_refs: set[str] = set()
     for idx, sched in enumerate(schedules):
         sid = str(sched.get("id") or sched.get("schedule_id") or f"schedule[{idx}]")
         if sid in seen_ids:
             errors.append(f"schedules/schedules.json: duplicate schedule id {sid!r}")
         seen_ids.add(sid)
+
+        spec_refs = sched.get("spec_refs")
+        if isinstance(spec_refs, list):
+            for ref in spec_refs:
+                if isinstance(ref, str):
+                    observed_spec_refs.add(ref)
 
         desc = (
             sched.get("scenario")
@@ -2061,6 +2231,29 @@ def _validate_schedules_fixtures(
                         errors.append(
                             f"schedules/schedules.json: schedule {sid!r} references unknown error {ec!r}"
                         )
+
+    # Validate Cross-Language JSON Numeric Profile metadata (E10) and Review E coverage (E1-E14).
+    if isinstance(data, Mapping):
+        num_prof = data.get("cross_language_numeric_profile")
+        if not isinstance(num_prof, Mapping):
+            errors.append(
+                "schedules/schedules.json: missing cross_language_numeric_profile block (E10)"
+            )
+        else:
+            if num_prof.get("min_safe_integer") != SAFE_INT_MIN or num_prof.get(
+                "max_safe_integer"
+            ) != SAFE_INT_MAX:
+                errors.append(
+                    "schedules/schedules.json: cross_language_numeric_profile safe integer bounds "
+                    f"must be [{SAFE_INT_MIN}, {SAFE_INT_MAX}] (E10)"
+                )
+    missing_review_e = sorted(
+        REQUIRED_REVIEW_E_REFS - observed_spec_refs, key=lambda r: int(r[1:])
+    )
+    if missing_review_e:
+        errors.append(
+            f"schedules/schedules.json: missing Review E spec_refs {missing_review_e}"
+        )
 
     return len(schedules)
 
@@ -2129,6 +2322,13 @@ def self_check(conformance_dir: Path | str | None = None) -> SelfCheckResult:
                     "created_at": "2026-12-15T23:00:00.000Z",
                     "app_id": APP_ID,
                 },
+                "mount": {
+                    "fstype": "apfs",
+                    "local_locks": True,
+                    "persistent": True,
+                    "mount_point": "/",
+                    "resolution_method": "statfs",
+                },
                 "error": {
                     "code": "IO_ERROR",
                     "name": "IoError",
@@ -2141,6 +2341,14 @@ def self_check(conformance_dir: Path | str | None = None) -> SelfCheckResult:
                 errors.append("normalization self-test: UUID positional mapping failed")
             if norm_sample["descriptor"]["created_at"] != "<TIMESTAMP>":
                 errors.append("normalization self-test: timestamp normalization failed")
+            if norm_sample["mount"]["resolution_method"] != "<RESOLUTION_METHOD>":
+                errors.append(
+                    "normalization self-test: mount.resolution_method normalization failed (E11)"
+                )
+            if norm_sample["mount"]["local_locks"] is not True:
+                errors.append(
+                    "normalization self-test: mount.local_locks must never be normalized"
+                )
             if norm_sample["error"]["code"] != "IO_ERROR":
                 errors.append("normalization self-test: error.code must never be normalized")
         except Exception as exc:  # noqa: BLE001
@@ -3141,10 +3349,13 @@ def _assert_fsinspect_envelope(
     *,
     expected_exit_code: int,
     expected_path_exists: bool | None,
-    expect_store_null: bool = True,
     expected_error_code: str | None = None,
 ) -> list[str]:
-    """Assert f2.0 fsinspect mount-only JSON envelope invariants (D7)."""
+    """Assert f2.0 strictly mount-only fsinspect JSON envelope invariants (D7, E11).
+
+    `fsinspect` MUST ALWAYS emit `store: null` (even on existing store directories)
+    and a `mount.resolution_method` belonging to `VALID_RESOLUTION_METHODS`.
+    """
     diffs: list[str] = []
     if not isinstance(envelope, dict):
         return [f"stdout JSON root must be an object, got {type(envelope).__name__}"]
@@ -3178,6 +3389,11 @@ def _assert_fsinspect_envelope(
                 diffs.append("mount.local_locks must be a boolean")
             if not isinstance(mount.get("persistent"), bool):
                 diffs.append("mount.persistent must be a boolean")
+            if mount.get("resolution_method") not in VALID_RESOLUTION_METHODS:
+                diffs.append(
+                    f"mount.resolution_method invalid: {mount.get('resolution_method')!r}; "
+                    f"expected one of {sorted(VALID_RESOLUTION_METHODS)} (E11)"
+                )
         reloc = envelope.get("relocation")
         if not isinstance(reloc, dict):
             diffs.append("relocation must be an object on exit 0")
@@ -3192,8 +3408,10 @@ def _assert_fsinspect_envelope(
                 diffs.append(
                     f"relocation.sharing_scope invalid: {reloc.get('sharing_scope')!r}"
                 )
-        if expect_store_null and envelope.get("store") is not None:
-            diffs.append(f"store must be null on mount-only path, got {envelope.get('store')!r}")
+        if envelope.get("store") is not None:
+            diffs.append(
+                f"store must ALWAYS be null on strictly mount-only fsinspect (E11), got {envelope.get('store')!r}"
+            )
         if envelope.get("error") is not None:
             diffs.append(f"error must be null on exit 0, got {envelope.get('error')!r}")
     else:
@@ -3653,7 +3871,6 @@ def _run_fsinspect_suite(
                 parsed,
                 expected_exit_code=expected_exit,
                 expected_path_exists=expected_path_exists,
-                expect_store_null=True,
                 expected_error_code=expected_error_code,
             )
         )
@@ -3712,7 +3929,23 @@ def _run_fsinspect_suite(
             )
         )
 
-    # 3. Unreadable mode-000 ancestor -> exit 1, IO_ERROR.
+    # 3. Existing healthy store directory -> exit 0, path_exists=True, store=null ALWAYS (E11), zero writes.
+    with tempfile.TemporaryDirectory(prefix="fsqlite-conf-fsi-store-") as tmp:
+        root = Path(tmp)
+        existing = root / "existing-store"
+        materialize_wal_store(existing)
+        results.append(
+            _run_one(
+                "fsinspect-existing-store",
+                existing,
+                root,
+                expected_exit=0,
+                expected_path_exists=True,
+                check_zero_writes_in=existing,
+            )
+        )
+
+    # 4. Unreadable mode-000 ancestor -> exit 1, IO_ERROR.
     if skip_permission_bits:
         results.append(
             CaseResult(
@@ -3944,6 +4177,45 @@ def _run_cli_contract_suite(
                 timeout_seconds=timeout_seconds,
             )
         )
+
+    # 4. Unified CLI gc flag matrix (E7): bare, --dry-run, --quiescent, --dry-run --quiescent
+    #    preview (exit 0, zero deletions); --apply alone -> QuiescenceRequiredError (exit 1);
+    #    --dry-run --apply -> InvalidArgumentError (exit 1); --retain 0 -> InvalidArgumentError;
+    #    ONLY --apply --quiescent deletes.
+    with tempfile.TemporaryDirectory(prefix="fsqlite-conf-cli-gc-") as tmp:
+        root = Path(tmp)
+        store_dir = root / "store"
+        materialize_snapshot_store(store_dir, generations=2)
+        gc_matrix = [
+            ("gc-bare-preview", ["gc", str(store_dir), "--retain", "1", "--json"], 0, "healthy", None),
+            ("gc-dry-run-preview", ["gc", str(store_dir), "--dry-run", "--retain", "1", "--json"], 0, "healthy", None),
+            ("gc-quiescent-preview", ["gc", str(store_dir), "--quiescent", "--retain", "1", "--json"], 0, "healthy", None),
+            ("gc-dry-run-quiescent-preview", ["gc", str(store_dir), "--dry-run", "--quiescent", "--retain", "1", "--json"], 0, "healthy", None),
+            ("gc-apply-alone-rejected", ["gc", str(store_dir), "--apply", "--retain", "1", "--json"], 1, "error", "QUIESCENCE_REQUIRED"),
+            ("gc-dry-run-apply-rejected", ["gc", str(store_dir), "--dry-run", "--apply", "--json"], 1, "error", "INVALID_ARGUMENT"),
+            ("gc-dry-run-apply-quiescent-rejected", ["gc", str(store_dir), "--dry-run", "--apply", "--quiescent", "--json"], 1, "error", "INVALID_ARGUMENT"),
+            ("gc-retain-zero-rejected", ["gc", str(store_dir), "--retain", "0", "--json"], 1, "error", "INVALID_ARGUMENT"),
+            ("gc-apply-quiescent-deletes", ["gc", str(store_dir), "--apply", "--quiescent", "--retain", "1", "--json"], 0, "healthy", None),
+        ]
+        for cid, args, ec, st, err_code in gc_matrix:
+            results.append(
+                _run_store_invocation(
+                    suite="cli",
+                    case_id=cid,
+                    cli_cmd=cli_cmd,
+                    subcommand_args=args,
+                    root_dir=root,
+                    store_dir=store_dir,
+                    expected_exit_code=ec,
+                    expected_state=st,
+                    expected_error_code=err_code,
+                    expected_depth=None,
+                    expected_checks=None,
+                    taxonomy_codes=taxonomy_codes,
+                    norm_spec=norm_spec,
+                    timeout_seconds=timeout_seconds,
+                )
+            )
 
     return results
 

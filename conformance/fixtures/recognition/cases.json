@@ -590,7 +590,8 @@
       ],
       "spec_refs": [
         "C11",
-        "C14"
+        "C14",
+        "E8"
       ],
       "notes": "Missing HEAD snapshot file for current head H MUST ALWAYS classify as corrupt (exit 3) on both structural and deep checks."
     },
@@ -636,9 +637,10 @@
       "spec_refs": [
         "A22",
         "C5",
-        "D6"
+        "D6",
+        "E14"
       ],
-      "notes": "Same-size HEAD snapshot whose SHA-256 disagrees with manifest.sha256 passes O(1) structural check (honestly reporting verified_checksums: false) and MUST fail validate --deep as corrupt (exit 3)."
+      "notes": "Same-size HEAD snapshot whose SHA-256 disagrees with manifest.sha256 passes structural check (O(1) in DB byte size, honestly reporting verified_checksums: false) and MUST fail validate --deep as corrupt (exit 3)."
     },
     {
       "id": "corrupt-snapshot-receipt-gap",
@@ -932,9 +934,10 @@
       "spec_refs": [
         "C11",
         "C17",
-        "D6"
+        "D6",
+        "E8"
       ],
-      "notes": "Gap-free commits/000000000001.json and 000000000002.json with reclaimed historical snapshot gen 1 MUST validate healthy with present_snapshots=1 and reclaimed_snapshots=1 (C11)."
+      "notes": "Gap-free commits/000000000001.json and 000000000002.json with reclaimed historical snapshot gen 1 MUST validate healthy with present_snapshots=1 and reclaimed_snapshots=1 (C11, E8)."
     },
     {
       "id": "healthy-snapshot-with-concurrent-tmp",

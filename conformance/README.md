@@ -43,25 +43,29 @@ these schemas directly.
   `--json` envelopes for all store subcommands (`info`, `validate`, `stats`, `doctor`,
   `compact`, `gc`, `seal`) with explicit `null` values for every unavailable top-level
   key and all six `checks` keys across exits `0` through `4`, all four
-  `validate [--deep] [--blobs]` flag combinations, the mount-only and store-present
-  `fsinspect` envelopes (`exit 0`, zero writes, `store: null` on empty or missing
-  paths), bare `gc` dry-run vs.
-  `--quiescent` vs. `QuiescenceRequiredError`, and database-only `seal`
-  (`has_external_blobs`).
+  `validate [--deep] [--blobs]` flag combinations, the strictly mount-only `fsinspect`
+  envelope (`exit 0`, zero writes, `store: null` always across empty, missing, and
+  existing store paths), the unified `gc` flag matrix (`--dry-run | --apply`,
+  `--quiescent`, `--retain <N>`: bare `gc`, `--dry-run`, `--quiescent`, and
+  `--dry-run --quiescent` preview; `--apply` alone raises `QuiescenceRequiredError`;
+  `--dry-run --apply` raises `InvalidArgumentError`; only `--apply --quiescent`
+  deletes), and database-only `seal` (`has_external_blobs`).
 - **[schemas/normalization.json](schemas/normalization.json):** Specifies structural
   validation followed by deterministic replacement of UUIDv4 values (`<UUID>` /
   `<UUID_1>`), UTC RFC 3339 timestamps (`<TIMESTAMP>`), store paths (`<STORE_DIR>` /
-  `<ROOT>`), SQLite versions (`<SQLITE_VERSION>`), host/process tokens (`<HOST>`,
-  `<PID>`, `<BOOT_ID>`, `<PID_NS>`, `<PID_START>`, `<WRITER_ID>`), variable
-  byte/duration metrics, and diagnostic `error.message` text while prohibiting
-  normalization of error codes, exit codes, enums, or check verdicts.
+  `<ROOT>`), SQLite versions (`<SQLITE_VERSION>`), `mount.resolution_method` enum values
+  (`<RESOLUTION_METHOD>`), host/process tokens (`<HOST>`, `<PID>`, `<BOOT_ID>`,
+  `<PID_NS>`, `<PID_START>`, `<WRITER_ID>`), variable byte/duration metrics, and
+  diagnostic `error.message` text while prohibiting normalization of error codes, exit
+  codes, enums, or check verdicts.
 
 ## Fixture Suites
 
-- **[fixtures/strict-json/cases.json](fixtures/strict-json/cases.json):** Raw-byte
+- **[fixtures/strict-json/cases.json](fixtures/strict-json/cases.json):** 25 raw-byte
   `fsqlite.json` files on disk covering valid `wal`, `snapshot`, and `wal+cas`
   descriptors, duplicate `"format"` keys, decimal/exponent/string/boolean `app_id`
-  encodings, wrong `app_id`, unknown `f2.0` keys, leading UTF-8 BOM (`0xEF 0xBB 0xBF`),
+  encodings, wrong `app_id`, unknown `f2.0` keys, forbidden `durability="cache"` paired
+  with `blobs_mode="cas"` (`cache-with-cas.json`), leading UTF-8 BOM (`0xEF 0xBB 0xBF`),
   exact `65537`-byte oversized JSON, `f1.0`/`f3.0` unsupported format dispatch, invalid
   enum/UUID/timestamp values, truncated JSON, and non-object JSON arrays.
 - **[fixtures/recognition/cases.json](fixtures/recognition/cases.json):** Declarative
@@ -84,8 +88,10 @@ these schemas directly.
   `null`/incomparable fallback, and strict `fs_now_ms - mtime_ms > ttl_ms` boundary
   cases.
 - **[fixtures/schedules/schedules.json](fixtures/schedules/schedules.json):** Structured
-  catalog of all normative conformance categories and black-box schedules spanning
-  `A1`-`A18`, `A20`-`A23`, `A26`-`A27`, `B1`-`B8`, `C1`-`C17`, and `D1`-`D8`.
+  catalog of all 13 normative conformance categories, the Cross-Language JSON Numeric
+  Profile (`+-(2^53 - 1)` finite binary64 safe-integer boundary), and black-box
+  schedules spanning `A1`-`A18`, `A20`-`A23`, `A26`-`A27`, `B1`-`B8`, `C1`-`C17`,
+  `D1`-`D8`, and `E1`-`E14`.
 
 ## Adapter CLI Contract (`--cli`)
 
@@ -106,15 +112,15 @@ python3 conformance/runner.py --cli "target/debug/fsqlite"
 The CLI executable invoked via `--cli` MUST satisfy four rules:
 
 1. **Consistent subcommand and flag spellings:** Implement `info`, `validate [--deep]
-   [--blobs]`, `stats`, `doctor`, `fsinspect`, `compact [--vacuum]`, `gc [--apply]
-   [--dry-run] [--quiescent] [--retain <N>]`, and `seal <dir> <dest>`, each accepting
+   [--blobs]`, `stats`, `doctor`, `fsinspect`, `compact [--vacuum]`, `gc [--dry-run |
+   --apply] [--quiescent] [--retain <N>]`, and `seal <dir> <dest>`, each accepting
    `--json`.
 2. **Single UTF-8 JSON object on stdout:** Emit exactly one JSON object to stdout under
    `--json` matching [schemas/cli-envelopes.json](schemas/cli-envelopes.json) with no
    omitted keys and explicit `null` for every unavailable field.
 3. **Exact process exit codes (`0` through `4`):** Exit `0` for healthy/success
-   (including mount-only `fsinspect`), `1` for operational/argument/I/O errors, `2` for
-   `in-flight`, `3` for `corrupt`, and `4` for `not-a-store`, `invalid`, or
+   (including strictly mount-only `fsinspect`), `1` for operational/argument/I/O errors,
+   `2` for `in-flight`, `3` for `corrupt`, and `4` for `not-a-store`, `invalid`, or
    `unsupported`.
 4. **Non-root permission gate:** Run `make permission-bits` before executing cases
    marked `requires_permission_bits: true` so `EACCES` tests never pass vacuously under

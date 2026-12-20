@@ -21,7 +21,7 @@
     "strict_json": {
       "path": "fixtures/strict-json/cases.json",
       "kind": "raw-byte-files",
-      "description": "Raw-byte fsqlite.json fixtures testing duplicate keys, exact integer tokens, unknown fields, UTF-8 BOM, 64 KiB cap, format dispatch, and malformed JSON."
+      "description": "Raw-byte fsqlite.json fixtures testing duplicate keys, exact integer tokens, unknown fields, forbidden durability=cache with blobs_mode=cas, UTF-8 BOM, 64 KiB cap, format dispatch, and malformed JSON."
     },
     "recognition": {
       "path": "fixtures/recognition/cases.json",
@@ -41,7 +41,7 @@
     "schedules": {
       "path": "fixtures/schedules/schedules.json",
       "kind": "conformance-schedules",
-      "description": "Structured catalog of all normative conformance categories and schedules covering A1-A18, A20-A23, A26-A27, B1-B8, C1-C17, and D1-D8."
+      "description": "Structured catalog of all normative conformance categories and schedules covering A1-A18, A20-A23, A26-A27, B1-B8, C1-C17, D1-D8, and E1-E14."
     }
   },
   "cli_adapter_contract": {

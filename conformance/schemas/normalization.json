@@ -18,7 +18,6 @@
         "revision.epoch",
         "error.details.attempt_id",
         "locks[].token",
-        "store.descriptor.store_id",
         "store_id",
         "attempt_id",
         "epoch",
@@ -43,7 +42,6 @@
       "description": "Validate strict RFC 3339 / ISO-8601 UTC timestamps ending in Z and replace with <TIMESTAMP>.",
       "target_fields": [
         "descriptor.created_at",
-        "store.descriptor.created_at",
         "created_at",
         "heartbeat_at",
         "applied_at",
@@ -246,6 +244,24 @@
       },
       "placeholder": "<ERROR_MESSAGE>",
       "mode": "fixed_placeholder"
+    },
+    {
+      "id": "mount-resolution-method",
+      "order": 9,
+      "description": "Validate mount.resolution_method against the allowed normative enum set and replace with <RESOLUTION_METHOD> so runtimes using different compliant OS APIs (for example, macOS statfs vs. Node.js sbin_mount) compare deterministically (E11).",
+      "target_fields": [
+        "mount.resolution_method"
+      ],
+      "allowed_values": [
+        "statfs",
+        "sbin_mount",
+        "statx_mountinfo",
+        "statx_statmount",
+        "mountinfo_tree",
+        "unknown"
+      ],
+      "placeholder": "<RESOLUTION_METHOD>",
+      "mode": "enum_placeholder"
     }
   ],
   "never_normalize_fields": [

@@ -8,10 +8,12 @@ Validates:
    ``never_normalize_fields``.
 3. ``parse_mountinfo()`` + ``resolve_mount_topology()`` + ``classify_linux_fstype()``
    against ALL 14 cases in ``conformance/fixtures/mountinfo/cases.json``.
-4. ``load_json_strict()`` and raw-byte properties against ALL 24 files in
-   ``conformance/fixtures/strict-json/cases.json``.
+4. ``load_json_strict()`` and raw-byte properties against ALL 25 files in
+   ``conformance/fixtures/strict-json/cases.json`` (including E12 ``cache-with-cas.json``).
 5. Materialization of ALL 31 recognition recipes in
    ``conformance/fixtures/recognition/cases.json`` plus ``requires_permission_bits`` probing.
+6. E7 ``gc`` flag matrix, E10 numeric profile, E11 strictly mount-only ``fsinspect`` +
+   ``<RESOLUTION_METHOD>`` normalization, and full ``E1``-``E14`` schedule coverage.
 """
 
 from __future__ import annotations
@@ -44,11 +46,11 @@ class TestSelfCheckAndManifest(unittest.TestCase):
         self.assertEqual(res.warnings, [])
         self.assertEqual(res.counts.get("schemas_validated"), 3)
         self.assertEqual(res.counts.get("taxonomy_error_codes"), 20)
-        self.assertEqual(res.counts.get("strict_json_cases"), 24)
+        self.assertEqual(res.counts.get("strict_json_cases"), 25)
         self.assertEqual(res.counts.get("recognition_cases"), 31)
         self.assertEqual(res.counts.get("mountinfo_files"), 7)
         self.assertGreaterEqual(res.counts.get("dirlock_cases", 0), 20)
-        self.assertGreaterEqual(res.counts.get("schedules", 0), 13)
+        self.assertEqual(res.counts.get("schedules"), 13)
 
     def test_load_manifest_and_cli_json_self_check(self) -> None:
         manifest = runner.load_manifest(CONFORMANCE_DIR)
@@ -280,6 +282,8 @@ class TestNormalizeValue(unittest.TestCase):
             ({"error": {"message": "   "}}, "non-empty string"),
             ({"pid": 0}, "below minimum"),
             ({"db_bytes": -1}, "below minimum"),
+            ({"mount": {"resolution_method": "sbin_mount_cached"}}, "invalid mount.resolution_method"),
+            ({"mount": {"resolution_method": "unknown_backend"}}, "invalid mount.resolution_method"),
         ]
         for sample, pattern in bad_samples:
             with self.subTest(sample=sample):
@@ -287,6 +291,96 @@ class TestNormalizeValue(unittest.TestCase):
                     runner.normalize_value(
                         sample, normalization_spec=self.norm_spec, strict_validation=True
                     )
+
+    def test_mount_resolution_method_enum_validated_and_normalized_e11(self) -> None:
+        for method in sorted(runner.VALID_RESOLUTION_METHODS):
+            with self.subTest(method=method):
+                sample = {
+                    "mount": {
+                        "fstype": "apfs",
+                        "local_locks": True,
+                        "persistent": True,
+                        "mount_point": "/",
+                        "resolution_method": method,
+                    }
+                }
+                norm = runner.normalize_value(
+                    sample, normalization_spec=self.norm_spec, strict_validation=True
+                )
+                self.assertEqual(norm["mount"]["resolution_method"], "<RESOLUTION_METHOD>")
+                self.assertIs(norm["mount"]["local_locks"], True)
+                self.assertIs(norm["mount"]["persistent"], True)
+
+
+class TestReviewESchemaContracts(unittest.TestCase):
+    def test_fsinspect_envelope_strictly_mount_only_and_enum_checked_e11(self) -> None:
+        valid_envelope = {
+            "ok": True,
+            "path": "/tmp/existing-store",
+            "resolved_ancestor": "/tmp/existing-store",
+            "path_exists": True,
+            "mount": {
+                "fstype": "apfs",
+                "local_locks": True,
+                "persistent": True,
+                "mount_point": "/",
+                "resolution_method": "sbin_mount",
+            },
+            "relocation": {
+                "would_relocate_wal_cache": False,
+                "effective_path": "/tmp/existing-store",
+                "reloc_hash": "0123456789abcdef0123456789abcdef",
+                "sharing_scope": "shared-local",
+            },
+            "store": None,
+            "error": None,
+        }
+        self.assertEqual(
+            runner._assert_fsinspect_envelope(
+                valid_envelope, expected_exit_code=0, expected_path_exists=True
+            ),
+            [],
+        )
+
+        # Even on an existing store, non-null store MUST fail E11!
+        non_null_store = dict(valid_envelope, store={"state": "healthy", "depth": "structural"})
+        diffs = runner._assert_fsinspect_envelope(
+            non_null_store, expected_exit_code=0, expected_path_exists=True
+        )
+        self.assertTrue(any("store must ALWAYS be null" in d for d in diffs), diffs)
+
+        # Invalid mount.resolution_method MUST fail E11!
+        bad_method = {
+            **valid_envelope,
+            "mount": {**valid_envelope["mount"], "resolution_method": "sbin_mount_cached"},
+        }
+        diffs_method = runner._assert_fsinspect_envelope(
+            bad_method, expected_exit_code=0, expected_path_exists=True
+        )
+        self.assertTrue(any("mount.resolution_method invalid" in d for d in diffs_method), diffs_method)
+
+    def test_schedules_cover_all_review_e_refs_and_e10_numeric_profile(self) -> None:
+        sched_path = CONFORMANCE_DIR / "fixtures" / "schedules" / "schedules.json"
+        data = runner.load_json_strict(sched_path)
+        self.assertEqual(len(data["schedules"]), 13)
+
+        num_prof = data["cross_language_numeric_profile"]
+        self.assertEqual(num_prof["spec_ref"], "E10")
+        self.assertEqual(num_prof["min_safe_integer"], -(2**53 - 1))
+        self.assertEqual(num_prof["max_safe_integer"], 2**53 - 1)
+        self.assertIn("9007199254740992", num_prof["rejected_tokens"])
+        self.assertIn("9007199254740993", num_prof["rejected_tokens"])
+        self.assertIn("-9007199254740992", num_prof["rejected_tokens"])
+        self.assertIn("1e309", num_prof["rejected_tokens"])
+
+        observed_refs: set[str] = set()
+        for sched in data["schedules"]:
+            observed_refs.update(sched.get("spec_refs", []))
+        expected_e = {f"E{i}" for i in range(1, 15)}
+        self.assertTrue(
+            expected_e.issubset(observed_refs),
+            f"Missing Review E refs: {sorted(expected_e - observed_refs)}",
+        )
 
 
 class TestMountinfoParsingAndTopology(unittest.TestCase):
@@ -354,11 +448,11 @@ class TestMountinfoParsingAndTopology(unittest.TestCase):
 
 
 class TestStrictJsonFixtures(unittest.TestCase):
-    def test_load_json_strict_and_forensic_rules_on_all_24_files(self) -> None:
+    def test_load_json_strict_and_forensic_rules_on_all_25_files(self) -> None:
         sj_dir = CONFORMANCE_DIR / "fixtures" / "strict-json"
         data = runner.load_json_strict(sj_dir / "cases.json")
         cases = data["cases"]
-        self.assertEqual(len(cases), 24)
+        self.assertEqual(len(cases), 25)
 
         strict_parse_failures = {
             "strict-duplicate-format-key": "duplicate JSON object key",
@@ -434,6 +528,12 @@ class TestStrictJsonFixtures(unittest.TestCase):
                     self.assertNotRegex(obj["store_id"], runner.UUID4_RE)
                 elif cid == "strict-invalid-timestamp-no-z":
                     self.assertNotRegex(obj["created_at"], runner.TIMESTAMP_UTC_RE)
+                elif cid == "strict-cache-with-cas":
+                    self.assertEqual(obj["durability"], "cache")
+                    self.assertEqual(obj["blobs_mode"], "cas")
+                    self.assertEqual(case["expected_state"], "invalid")
+                    self.assertEqual(case["expected_exit_code"], 4)
+                    self.assertEqual(case["expected_error_code"], "INVALID_DESCRIPTOR")
                 else:
                     self.fail(f"Unhandled strict-json case id: {cid}")
 

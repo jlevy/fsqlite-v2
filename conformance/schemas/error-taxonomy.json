@@ -80,7 +80,7 @@
       "exit_code": 4,
       "error_code": "INVALID_DESCRIPTOR",
       "library_error": "InvalidDescriptorError",
-      "description": "fsqlite.json exists but is a symlink, non-regular file, exceeds 65536 bytes, contains malformed or duplicate-key JSON, UTF-8 BOM, unknown f2.0 fields, or violates field type/value constraints."
+      "description": "fsqlite.json exists but is a symlink, non-regular file, exceeds 65536 bytes, contains malformed or duplicate-key JSON, UTF-8 BOM, unknown f2.0 fields, violates field type/numeric/value constraints, or combines durability=\"cache\" with blobs_mode=\"cas\" (E10, E12)."
     },
     {
       "state": "unsupported",
@@ -192,7 +192,7 @@
       "in_normative_taxonomy_table": true,
       "retryable_in_write_retryable": false,
       "required_details": [],
-      "trigger": "Guarded write Tx observed that SQLite terminated the owned transaction (sqlite3_get_autocommit(db) != 0 / !conn.in_transaction), such as after a caught OR ROLLBACK clause or RAISE(ROLLBACK) trigger; subsequent SQL, revision bumps, and publication are refused."
+      "trigger": "Guarded write Tx or guarded read ReadTx observed that SQLite terminated the owned transaction (sqlite3_get_autocommit(db) != 0 / !conn.in_transaction), such as after a caught OR ROLLBACK clause, RAISE(ROLLBACK) trigger, or read-path OOM/heap-limit automatic rollback; handle is permanently invalidated and subsequent SQL, callback return, revision bumps, and publication are refused (C3, E2, E13)."
     },
     {
       "library_error": "ReadOnlyTransactionError",
@@ -214,7 +214,7 @@
       "in_normative_taxonomy_table": true,
       "retryable_in_write_retryable": false,
       "required_details": [],
-      "trigger": "Destructive garbage collection (gc(dry_run=False, quiescent=False)) invoked without explicit quiescent=True (--quiescent)."
+      "trigger": "Destructive garbage collection (gc(dry_run=False, quiescent=False) / fsqlite gc <path> --apply without --quiescent) invoked without explicit quiescent=True (--quiescent) (E7)."
     },
     {
       "library_error": "GuestReadRequiresExportError",
@@ -258,7 +258,7 @@
       "in_normative_taxonomy_table": true,
       "retryable_in_write_retryable": false,
       "required_details": [],
-      "trigger": "Invalid API or CLI option combination (for example, validate --blobs without --deep, validate --deep --blobs on a store with blobs_mode != \"cas\", or invalid retain < 1)."
+      "trigger": "Invalid API or CLI option combination (for example, durability=\"cache\" paired with blobs_mode=\"cas\" in init()/open_or_create(), gc --dry-run --apply, validate --blobs without --deep, validate --deep --blobs on a store with blobs_mode != \"cas\", or invalid retain < 1) (D6, E7, E12)."
     },
     {
       "library_error": "IoError",
@@ -313,7 +313,7 @@
       "in_normative_taxonomy_table": false,
       "retryable_in_write_retryable": false,
       "required_details": [],
-      "trigger": "fsqlite.json is a symlink, non-regular file, exceeds 65536 bytes, has UTF-8 BOM or invalid UTF-8, malformed or duplicate-key JSON, unknown f2.0 keys, or non-conforming field encodings/values."
+      "trigger": "fsqlite.json is a symlink, non-regular file, exceeds 65536 bytes, has UTF-8 BOM or invalid UTF-8, malformed or duplicate-key JSON, unknown f2.0 keys, non-conforming field/numeric encodings or values, or forbidden durability=\"cache\" with blobs_mode=\"cas\" (E10, E12)."
     },
     {
       "library_error": "UnsupportedFormatError",

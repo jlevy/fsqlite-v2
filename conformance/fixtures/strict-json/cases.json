@@ -2,7 +2,7 @@
   "format_version": "f2.0",
   "schema_version": 1,
   "spec_reference": "docs/format-spec.md#strict-json-acceptance-rules",
-  "description": "Raw-byte fsqlite.json descriptor conformance vectors exercising strict UTF-8, byte caps, duplicate-key rejection, exact integer token encoding, format dispatch, and unknown-field rejection.",
+  "description": "Raw-byte fsqlite.json descriptor conformance vectors exercising strict UTF-8, byte caps, duplicate-key rejection, exact integer token encoding, forbidden cross-field combinations (cache + cas), format dispatch, and unknown-field rejection.",
   "cases": [
     {
       "id": "strict-valid-wal",
@@ -377,6 +377,22 @@
         "A23"
       ],
       "notes": "Top-level JSON value is an array instead of an object; Step 3 classifies non-object roots as invalid (exit 4)."
+    },
+    {
+      "id": "strict-cache-with-cas",
+      "file": "cache-with-cas.json",
+      "descriptor_valid": false,
+      "requires_engine_baseline": false,
+      "expected_state": "invalid",
+      "expected_exit_code": 4,
+      "expected_error_code": "INVALID_DESCRIPTOR",
+      "expected_error_name": "InvalidDescriptorError",
+      "expected_error_details": {},
+      "spec_refs": [
+        "A23",
+        "E12"
+      ],
+      "notes": "durability=\"cache\" paired with blobs_mode=\"cas\" is forbidden in f2.0 (E12); authoritative CasBlobs stores require durability=\"authoritative\", so on-disk descriptors combining cache + cas MUST classify as invalid (exit 4, INVALID_DESCRIPTOR)."
     }
   ]
 }
