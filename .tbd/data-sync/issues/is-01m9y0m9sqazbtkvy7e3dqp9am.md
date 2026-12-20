@@ -3,13 +3,17 @@ type: is
 id: is-01m9y0m9sqazbtkvy7e3dqp9am
 title: "Phase 3: TypeScript package and CLI (packages/typescript, zero-dep node:sqlite)"
 kind: feature
-status: open
+status: in_progress
 priority: 2
-version: 1
+version: 2
 spec_path: docs/project/specs/active/plan-2026-12-15-fsqlite-toolkit.md
+delegate: antigravity-4cb0c1b6@192.168.2.128
 labels: []
 dependencies: []
 parent_id: is-01m9y0jf3hrgaypjhrygp4p523
+hold: null
+hold_until: null
 created_at: 2026-12-15T23:29:29.910Z
-updated_at: 2026-12-15T23:29:29.910Z
+updated_at: 2026-12-20T21:27:57.786Z
+started_at: 2026-12-20T21:27:57.784Z
 ---
