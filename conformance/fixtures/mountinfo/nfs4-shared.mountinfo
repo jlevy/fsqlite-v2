@@ -1,0 +1,2 @@
+29 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+601 29 0:48 / /mnt/nfs rw,relatime shared:2 - nfs4 10.1.2.3:/exports/fsqlite rw,vers=4.1,rsize=1048576,wsize=1048576,hard,proto=tcp,lookupcache=pos

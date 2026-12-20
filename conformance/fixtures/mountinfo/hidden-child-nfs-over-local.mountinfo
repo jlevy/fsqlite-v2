@@ -1,0 +1,3 @@
+29 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+101 29 259:3 / /mnt/sub rw,relatime shared:2 - ext4 /dev/nvme0n1p3 rw
+102 29 0:45 / /mnt rw,relatime shared:3 - nfs4 10.0.0.5:/exports/shared rw,vers=4.1,rsize=1048576,wsize=1048576,hard,proto=tcp,lookupcache=pos

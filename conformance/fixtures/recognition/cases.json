@@ -1,0 +1,1049 @@
+{
+  "format_version": "f2.0",
+  "schema_version": 1,
+  "spec_reference": "docs/format-spec.md#store-recognition-deep-verification-and-error-taxonomy",
+  "description": "Declarative directory-setup recipes covering all 6 f2.0 recognition states (not-a-store, in-flight, invalid, unsupported, corrupt, healthy) across structural and deep checks plus non-root EACCES permission probes.",
+  "cases": [
+    {
+      "id": "not-a-store-missing-path",
+      "category": "not-a-store",
+      "requires_permission_bits": false,
+      "setup": {
+        "kind": "missing"
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "not-a-store",
+          "expected_exit_code": 4,
+          "expected_error_code": "NOT_A_STORE",
+          "expected_error_name": "NotAStoreError",
+          "expected_depth": "structural"
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "not-a-store",
+          "expected_exit_code": 4,
+          "expected_error_code": "NOT_A_STORE",
+          "expected_error_name": "NotAStoreError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C14"
+      ],
+      "notes": "Non-existent path (stat ENOENT) classifies as not-a-store (exit 4)."
+    },
+    {
+      "id": "not-a-store-dangling-symlink",
+      "category": "not-a-store",
+      "requires_permission_bits": false,
+      "setup": {
+        "kind": "dangling_symlink"
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "not-a-store",
+          "expected_exit_code": 4,
+          "expected_error_code": "NOT_A_STORE",
+          "expected_error_name": "NotAStoreError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C14"
+      ],
+      "notes": "Dangling symlink target resolves to ENOENT via stat(<dir>) and classifies as not-a-store (exit 4)."
+    },
+    {
+      "id": "not-a-store-regular-file",
+      "category": "not-a-store",
+      "requires_permission_bits": false,
+      "setup": {
+        "kind": "regular_file"
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "not-a-store",
+          "expected_exit_code": 4,
+          "expected_error_code": "NOT_A_STORE",
+          "expected_error_name": "NotAStoreError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C14"
+      ],
+      "notes": "Target path that is a regular file rather than a directory classifies as not-a-store (exit 4)."
+    },
+    {
+      "id": "not-a-store-empty-dir",
+      "category": "not-a-store",
+      "requires_permission_bits": false,
+      "setup": {
+        "kind": "empty_dir"
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "not-a-store",
+          "expected_exit_code": 4,
+          "expected_error_code": "NOT_A_STORE",
+          "expected_error_name": "NotAStoreError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C14"
+      ],
+      "notes": "Empty existing directory contains neither fsqlite.json nor init/baseline markers -> not-a-store (exit 4)."
+    },
+    {
+      "id": "not-a-store-unrelated-files",
+      "category": "not-a-store",
+      "requires_permission_bits": false,
+      "setup": {
+        "files": {
+          "README.txt": "unrelated workspace\n",
+          "app.db": "not an fsqlite file\n",
+          "config.json": "{\"unrelated\": true}\n"
+        }
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "not-a-store",
+          "expected_exit_code": 4,
+          "expected_error_code": "NOT_A_STORE",
+          "expected_error_name": "NotAStoreError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C14"
+      ],
+      "notes": "Directory with unrelated user files only -> not-a-store (exit 4)."
+    },
+    {
+      "id": "in-flight-init-intent",
+      "category": "in-flight",
+      "requires_permission_bits": false,
+      "setup": {
+        "files": {
+          "init.intent.json": {
+            "format": "f2.0",
+            "store_id": "550e8400-e29b-41d4-a716-446655440000",
+            "engine": "wal",
+            "durability": "authoritative",
+            "blobs_mode": "none",
+            "app_id": 1179865420,
+            "schema_version": 1,
+            "attempt_id": "11111111-2222-4333-8444-555555555555",
+            "created_at": "2026-12-15T23:00:00.000Z"
+          }
+        }
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "in-flight",
+          "expected_exit_code": 2,
+          "expected_error_code": "STORE_IN_FLIGHT",
+          "expected_error_name": "StoreInFlightError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "C4",
+        "C14"
+      ],
+      "notes": "Immutable init.intent.json present without fsqlite.json -> in-flight (exit 2)."
+    },
+    {
+      "id": "in-flight-init-lock",
+      "category": "in-flight",
+      "requires_permission_bits": false,
+      "setup": {
+        "dirs": [
+          "locks",
+          "locks/init.lock"
+        ],
+        "files": {
+          "locks/init.lock/owner-22222222-3333-4444-8555-666666666666.json": {
+            "host": "init-host",
+            "boot_id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            "pid_namespace": "4026531836",
+            "pid": 4242,
+            "pid_start": 123456,
+            "pid_start_unit": "linux_jiffies",
+            "token": "22222222-3333-4444-8555-666666666666",
+            "created_at": "2026-12-15T23:00:00.000Z",
+            "heartbeat_at": "2026-12-15T23:00:00.000Z",
+            "ttl_ms": 60000
+          }
+        }
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "in-flight",
+          "expected_exit_code": 2,
+          "expected_error_code": "STORE_IN_FLIGHT",
+          "expected_error_name": "StoreInFlightError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A11",
+        "C4",
+        "C14"
+      ],
+      "notes": "Active or crashed locks/init.lock/ without fsqlite.json -> in-flight (exit 2)."
+    },
+    {
+      "id": "in-flight-descriptor-tmp",
+      "category": "in-flight",
+      "requires_permission_bits": false,
+      "setup": {
+        "files": {
+          "fsqlite.json.tmp.33333333-4444-4555-8666-777777777777": {
+            "format": "f2.0",
+            "store_id": "550e8400-e29b-41d4-a716-446655440000",
+            "engine": "wal",
+            "durability": "authoritative",
+            "blobs_mode": "none",
+            "app_id": 1179865420,
+            "created_at": "2026-12-15T23:00:00.000Z"
+          }
+        }
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "in-flight",
+          "expected_exit_code": 2,
+          "expected_error_code": "STORE_IN_FLIGHT",
+          "expected_error_name": "StoreInFlightError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A11",
+        "C14"
+      ],
+      "notes": "Staged fsqlite.json.tmp.<uuid> present without published fsqlite.json -> in-flight (exit 2)."
+    },
+    {
+      "id": "in-flight-orphaned-data-sqlite",
+      "category": "in-flight",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "write_descriptor": false,
+        "write_db": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "in-flight",
+          "expected_exit_code": 2,
+          "expected_error_code": "STORE_IN_FLIGHT",
+          "expected_error_name": "StoreInFlightError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A11",
+        "C4",
+        "C14"
+      ],
+      "notes": "Orphaned data.sqlite present without fsqlite.json -> in-flight (exit 2)."
+    },
+    {
+      "id": "in-flight-orphaned-commit-gen1",
+      "category": "in-flight",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "snapshot",
+        "generations": 1,
+        "write_descriptor": false
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "in-flight",
+          "expected_exit_code": 2,
+          "expected_error_code": "STORE_IN_FLIGHT",
+          "expected_error_name": "StoreInFlightError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A11",
+        "D1",
+        "D2",
+        "C14"
+      ],
+      "notes": "Orphaned commits/000000000001.json (and generation-1 snapshot) present without fsqlite.json -> in-flight (exit 2)."
+    },
+    {
+      "id": "invalid-symlinked-descriptor",
+      "category": "invalid",
+      "requires_permission_bits": false,
+      "setup": {
+        "copy_fixtures": {
+          "real-descriptor.json": "fixtures/strict-json/valid-wal.json"
+        },
+        "symlinks": {
+          "fsqlite.json": "real-descriptor.json"
+        }
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "invalid",
+          "expected_exit_code": 4,
+          "expected_error_code": "INVALID_DESCRIPTOR",
+          "expected_error_name": "InvalidDescriptorError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A23",
+        "C14"
+      ],
+      "notes": "Symlinked fsqlite.json MUST be rejected via O_NOFOLLOW as invalid (exit 4)."
+    },
+    {
+      "id": "invalid-directory-descriptor",
+      "category": "invalid",
+      "requires_permission_bits": false,
+      "setup": {
+        "dirs": [
+          "fsqlite.json"
+        ]
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "invalid",
+          "expected_exit_code": 4,
+          "expected_error_code": "INVALID_DESCRIPTOR",
+          "expected_error_name": "InvalidDescriptorError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A23",
+        "C14"
+      ],
+      "notes": "fsqlite.json as a directory rather than a regular file classifies as invalid (exit 4)."
+    },
+    {
+      "id": "invalid-malformed-json",
+      "category": "invalid",
+      "requires_permission_bits": false,
+      "setup": {
+        "copy_fixtures": {
+          "fsqlite.json": "fixtures/strict-json/truncated.json"
+        }
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "invalid",
+          "expected_exit_code": 4,
+          "expected_error_code": "INVALID_DESCRIPTOR",
+          "expected_error_name": "InvalidDescriptorError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A23",
+        "C14"
+      ],
+      "notes": "Malformed truncated JSON in fsqlite.json classifies as invalid (exit 4)."
+    },
+    {
+      "id": "invalid-duplicate-key-json",
+      "category": "invalid",
+      "requires_permission_bits": false,
+      "setup": {
+        "copy_fixtures": {
+          "fsqlite.json": "fixtures/strict-json/duplicate-format-key.json"
+        }
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "invalid",
+          "expected_exit_code": 4,
+          "expected_error_code": "INVALID_DESCRIPTOR",
+          "expected_error_name": "InvalidDescriptorError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A23",
+        "C14"
+      ],
+      "notes": "Duplicate format key in fsqlite.json MUST fail Step 3 as invalid (exit 4) before format dispatch."
+    },
+    {
+      "id": "unsupported-format-f3",
+      "category": "unsupported",
+      "requires_permission_bits": false,
+      "setup": {
+        "copy_fixtures": {
+          "fsqlite.json": "fixtures/strict-json/wrong-format-f3-extra-key.json"
+        }
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "unsupported",
+          "expected_exit_code": 4,
+          "expected_error_code": "UNSUPPORTED_FORMAT",
+          "expected_error_name": "UnsupportedFormatError",
+          "expected_error_details": {
+            "format": "f3.0"
+          },
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A23",
+        "C14"
+      ],
+      "notes": "Valid JSON object with format=\"f3.0\" and extra keys classifies immediately as unsupported (exit 4)."
+    },
+    {
+      "id": "corrupt-wal-missing-data-sqlite",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "write_descriptor": true,
+        "write_db": false
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A11",
+        "A22",
+        "C14"
+      ],
+      "notes": "Because fsqlite.json is published strictly LAST, valid wal fsqlite.json without data.sqlite MUST classify as corrupt (exit 3), never in-flight."
+    },
+    {
+      "id": "corrupt-wal-wrong-application-id",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "app_id": 999999,
+        "write_descriptor": true,
+        "write_db": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C14"
+      ],
+      "notes": "data.sqlite with PRAGMA application_id != 1179865420 classifies as corrupt (exit 3)."
+    },
+    {
+      "id": "corrupt-wal-mismatched-store-id",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "meta_store_id_override": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "write_descriptor": true,
+        "write_db": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A11",
+        "A22",
+        "C14"
+      ],
+      "notes": "fsqlite_meta.store_id disagrees with fsqlite.json.store_id -> corrupt (exit 3)."
+    },
+    {
+      "id": "corrupt-wal-corrupt-sqlite-pages",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "write_descriptor": true,
+        "write_db": false,
+        "files": {
+          "data.sqlite": "SQLite format 3\u0000CORRUPT-HEADER-AND-PAGES-NOT-A-VALID-BTREE"
+        }
+      },
+      "invocations": [
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C13",
+        "D6"
+      ],
+      "notes": "Corrupted SQLite database file fails header and PRAGMA quick_check under validate --deep as corrupt (exit 3)."
+    },
+    {
+      "id": "corrupt-snapshot-missing-head-snapshot",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "snapshot",
+        "generations": 1,
+        "drop_head_snapshot": true,
+        "write_descriptor": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "structural"
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "C11",
+        "C14"
+      ],
+      "notes": "Missing HEAD snapshot file for current head H MUST ALWAYS classify as corrupt (exit 3) on both structural and deep checks."
+    },
+    {
+      "id": "corrupt-snapshot-bad-head-sha256",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "snapshot",
+        "generations": 1,
+        "corrupt_head_sha256": true,
+        "write_descriptor": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural",
+          "expected_checks": {
+            "verified_checksums": false,
+            "verified_sqlite_integrity": false,
+            "verified_blobs": null,
+            "foreign_key_violations": null,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C5",
+        "D6"
+      ],
+      "notes": "Same-size HEAD snapshot whose SHA-256 disagrees with manifest.sha256 passes O(1) structural check (honestly reporting verified_checksums: false) and MUST fail validate --deep as corrupt (exit 3)."
+    },
+    {
+      "id": "corrupt-snapshot-receipt-gap",
+      "category": "corrupt",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "snapshot",
+        "generations": 2,
+        "remove": [
+          "commits/000000000001.json"
+        ],
+        "write_descriptor": true
+      },
+      "invocations": [
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "corrupt",
+          "expected_exit_code": 3,
+          "expected_error_code": "CORRUPT_STORE",
+          "expected_error_name": "CorruptStoreError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "C17",
+        "D6"
+      ],
+      "notes": "Missing commits/000000000001.json receipt while commits/000000000002.json exists violates permanent gap-free commits/1..H invariant -> corrupt (exit 3) under --deep."
+    },
+    {
+      "id": "healthy-wal-basic",
+      "category": "healthy",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "durability": "authoritative",
+        "blobs_mode": "none",
+        "write_descriptor": true,
+        "write_db": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural",
+          "expected_checks": {
+            "verified_checksums": false,
+            "verified_sqlite_integrity": false,
+            "verified_blobs": null,
+            "foreign_key_violations": null,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "deep",
+          "expected_checks": {
+            "verified_checksums": null,
+            "verified_sqlite_integrity": true,
+            "verified_blobs": null,
+            "foreign_key_violations": 0,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C14",
+        "D6"
+      ],
+      "notes": "Valid wal f2.0 store passes structural (exit 0) and deep (exit 0) validation."
+    },
+    {
+      "id": "healthy-wal-leftover-init-intent",
+      "category": "healthy",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "write_descriptor": true,
+        "write_db": true,
+        "files": {
+          "init.intent.json": {
+            "format": "f2.0",
+            "store_id": "550e8400-e29b-41d4-a716-446655440000",
+            "engine": "wal",
+            "durability": "authoritative",
+            "blobs_mode": "none",
+            "app_id": 1179865420,
+            "schema_version": 0,
+            "attempt_id": "11111111-2222-4333-8444-555555555555",
+            "created_at": "2026-12-15T23:00:00.000Z"
+          }
+        }
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "C4"
+      ],
+      "notes": "Leftover init.intent.json alongside valid published fsqlite.json and baseline is harmless post-crash state and classifies as healthy (exit 0)."
+    },
+    {
+      "id": "healthy-wal-symlinked-store-dir",
+      "category": "healthy",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "write_descriptor": true,
+        "write_db": true,
+        "symlink_store_dir": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A22"
+      ],
+      "notes": "Symlink pointing to a valid store directory is followed via stat(<dir>) and classifies as healthy (exit 0)."
+    },
+    {
+      "id": "healthy-wal-cas-basic",
+      "category": "healthy",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "wal",
+        "blobs_mode": "cas",
+        "write_descriptor": true,
+        "write_db": true
+      },
+      "invocations": [
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "deep",
+          "expected_checks": {
+            "verified_checksums": null,
+            "verified_sqlite_integrity": true,
+            "verified_blobs": false,
+            "foreign_key_violations": 0,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep",
+            "--blobs"
+          ],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "deep",
+          "expected_checks": {
+            "verified_checksums": null,
+            "verified_sqlite_integrity": true,
+            "verified_blobs": true,
+            "foreign_key_violations": 0,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        }
+      ],
+      "spec_refs": [
+        "A5",
+        "C13",
+        "D6"
+      ],
+      "notes": "Valid wal CAS store passes --deep (verified_blobs=false) and --deep --blobs (verified_blobs=true)."
+    },
+    {
+      "id": "healthy-snapshot-basic",
+      "category": "healthy",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "snapshot",
+        "generations": 1,
+        "write_descriptor": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural",
+          "expected_checks": {
+            "verified_checksums": false,
+            "verified_sqlite_integrity": false,
+            "verified_blobs": null,
+            "foreign_key_violations": null,
+            "present_snapshots": null,
+            "reclaimed_snapshots": null
+          }
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "deep",
+          "expected_checks": {
+            "verified_checksums": true,
+            "verified_sqlite_integrity": true,
+            "verified_blobs": null,
+            "foreign_key_violations": 0,
+            "present_snapshots": 1,
+            "reclaimed_snapshots": 0
+          }
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C11",
+        "C14",
+        "C17",
+        "D6"
+      ],
+      "notes": "Valid snapshot f2.0 store with 100% read-only recognition and deep validation (zero files created in leases/ or locks/)."
+    },
+    {
+      "id": "healthy-snapshot-reclaimed-historical",
+      "category": "healthy",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "snapshot",
+        "generations": 2,
+        "reclaim_generations": [
+          1
+        ],
+        "write_descriptor": true
+      },
+      "invocations": [
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "deep",
+          "expected_checks": {
+            "verified_checksums": true,
+            "verified_sqlite_integrity": true,
+            "verified_blobs": null,
+            "foreign_key_violations": 0,
+            "present_snapshots": 1,
+            "reclaimed_snapshots": 1
+          }
+        }
+      ],
+      "spec_refs": [
+        "C11",
+        "C17",
+        "D6"
+      ],
+      "notes": "Gap-free commits/000000000001.json and 000000000002.json with reclaimed historical snapshot gen 1 MUST validate healthy with present_snapshots=1 and reclaimed_snapshots=1 (C11)."
+    },
+    {
+      "id": "healthy-snapshot-with-concurrent-tmp",
+      "category": "healthy",
+      "requires_permission_bits": false,
+      "setup": {
+        "base_engine": "snapshot",
+        "generations": 1,
+        "files": {
+          "commits/.tmp-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.json": "{\"in_progress\": true}\n",
+          "snapshots/.tmp-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.sqlite": "partial-staging"
+        },
+        "write_descriptor": true
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "healthy",
+          "expected_exit_code": 0,
+          "expected_error_code": null,
+          "expected_depth": "structural"
+        }
+      ],
+      "spec_refs": [
+        "A22",
+        "C17"
+      ],
+      "notes": "Concurrent .tmp-* staging files alongside a valid snapshot head H are normal live activity and classify as healthy (exit 0)."
+    },
+    {
+      "id": "io-error-mode-000-descriptor",
+      "category": "operational-error",
+      "requires_permission_bits": true,
+      "setup": {
+        "base_engine": "wal",
+        "write_descriptor": true,
+        "write_db": true,
+        "chmod": {
+          "fsqlite.json": "000"
+        }
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "error",
+          "expected_exit_code": 1,
+          "expected_error_code": "IO_ERROR",
+          "expected_error_name": "IoError",
+          "expected_depth": "structural"
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "error",
+          "expected_exit_code": 1,
+          "expected_error_code": "IO_ERROR",
+          "expected_error_name": "IoError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "C13",
+        "C14"
+      ],
+      "notes": "Mode-000 fsqlite.json raises EACCES and MUST propagate as IoError (exit 1), NEVER downgrading to invalid or not-a-store. Gated on non-root permission-bit enforcement."
+    },
+    {
+      "id": "io-error-mode-000-directory",
+      "category": "operational-error",
+      "requires_permission_bits": true,
+      "setup": {
+        "base_engine": "wal",
+        "write_descriptor": true,
+        "write_db": true,
+        "chmod": {
+          ".": "000"
+        }
+      },
+      "invocations": [
+        {
+          "command": "info",
+          "flags": [],
+          "expected_state": "error",
+          "expected_exit_code": 1,
+          "expected_error_code": "IO_ERROR",
+          "expected_error_name": "IoError",
+          "expected_depth": "structural"
+        },
+        {
+          "command": "validate",
+          "flags": [
+            "--deep"
+          ],
+          "expected_state": "error",
+          "expected_exit_code": 1,
+          "expected_error_code": "IO_ERROR",
+          "expected_error_name": "IoError",
+          "expected_depth": "deep"
+        }
+      ],
+      "spec_refs": [
+        "C13",
+        "C14"
+      ],
+      "notes": "Mode-000 store directory raises EACCES and MUST propagate as IoError (exit 1), NEVER downgrading to not-a-store. Gated on non-root permission-bit enforcement."
+    }
+  ]
+}

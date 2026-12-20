@@ -1,0 +1,9 @@
+{
+  "format": "f2.0",
+  "store_id": "550E8400-E29B-11D4-A716-446655440000",
+  "engine": "wal",
+  "durability": "authoritative",
+  "blobs_mode": "none",
+  "app_id": 1179865420,
+  "created_at": "2026-12-15T23:00:00.000Z"
+}

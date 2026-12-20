@@ -1,0 +1,1387 @@
+{
+  "format_version": "f2.0",
+  "schema_version": 1,
+  "spec_reference": "docs/format-spec.md#cli---json-output-schemas-and-golden-normalization-rules",
+  "invariants": {
+    "no_omitted_keys": true,
+    "explicit_null_for_unavailable_fields": true,
+    "single_utf8_json_object_on_stdout": true,
+    "checks_always_has_all_six_keys": [
+      "verified_checksums",
+      "verified_sqlite_integrity",
+      "verified_blobs",
+      "foreign_key_violations",
+      "present_snapshots",
+      "reclaimed_snapshots"
+    ]
+  },
+  "shared_objects": {
+    "descriptor": {
+      "type": "object",
+      "additional_properties": false,
+      "required_keys": [
+        "format",
+        "store_id",
+        "engine",
+        "durability",
+        "blobs_mode",
+        "app_id",
+        "created_at"
+      ],
+      "fields": {
+        "format": {
+          "type": "string",
+          "const": "f2.0"
+        },
+        "store_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "engine": {
+          "type": "string",
+          "enum": [
+            "wal",
+            "snapshot"
+          ]
+        },
+        "durability": {
+          "type": "string",
+          "enum": [
+            "authoritative",
+            "cache"
+          ]
+        },
+        "blobs_mode": {
+          "type": "string",
+          "enum": [
+            "none",
+            "cache",
+            "cas",
+            "projection"
+          ]
+        },
+        "app_id": {
+          "type": "integer",
+          "const": 1179865420
+        },
+        "created_at": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?Z$"
+        }
+      }
+    },
+    "checks": {
+      "type": "object",
+      "additional_properties": false,
+      "required_keys": [
+        "verified_checksums",
+        "verified_sqlite_integrity",
+        "verified_blobs",
+        "foreign_key_violations",
+        "present_snapshots",
+        "reclaimed_snapshots"
+      ],
+      "fields": {
+        "verified_checksums": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "verified_sqlite_integrity": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "verified_blobs": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "foreign_key_violations": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "present_snapshots": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "reclaimed_snapshots": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "all_null_value": {
+        "verified_checksums": null,
+        "verified_sqlite_integrity": null,
+        "verified_blobs": null,
+        "foreign_key_violations": null,
+        "present_snapshots": null,
+        "reclaimed_snapshots": null
+      }
+    },
+    "error": {
+      "type": "object",
+      "additional_properties": false,
+      "required_keys": [
+        "code",
+        "name",
+        "message",
+        "details"
+      ],
+      "fields": {
+        "code": {
+          "type": "string",
+          "description": "Canonical UPPER_SNAKE_CASE error code from schemas/error-taxonomy.json."
+        },
+        "name": {
+          "type": "string",
+          "description": "Canonical PascalCase typed library error name from schemas/error-taxonomy.json."
+        },
+        "message": {
+          "type": "string",
+          "min_length": 1,
+          "description": "Non-empty human-readable diagnostic message; normalized during golden comparison."
+        },
+        "details": {
+          "type": "object",
+          "description": "Structured details object; MUST include attempt_id and version for COMMIT_OUTCOME_UNKNOWN and format for UNSUPPORTED_FORMAT."
+        }
+      }
+    },
+    "mount": {
+      "type": "object",
+      "additional_properties": false,
+      "required_keys": [
+        "fstype",
+        "local_locks",
+        "persistent",
+        "mount_point",
+        "resolution_method"
+      ],
+      "fields": {
+        "fstype": {
+          "type": "string"
+        },
+        "local_locks": {
+          "type": "boolean"
+        },
+        "persistent": {
+          "type": "boolean"
+        },
+        "mount_point": {
+          "type": "string"
+        },
+        "resolution_method": {
+          "type": "string",
+          "enum": [
+            "statx_mnt_id",
+            "statx_mnt_id_unique_statmount",
+            "mountinfo_tree",
+            "statfs",
+            "sbin_mount_cached"
+          ]
+        }
+      }
+    }
+  },
+  "store_command_base_envelope": {
+    "applies_to_commands": [
+      "info",
+      "validate",
+      "stats",
+      "doctor",
+      "compact",
+      "gc",
+      "seal"
+    ],
+    "required_top_level_keys": [
+      "ok",
+      "state",
+      "depth",
+      "path",
+      "effective_path",
+      "relocated",
+      "sharing_scope",
+      "descriptor",
+      "checks",
+      "error"
+    ],
+    "field_types": {
+      "ok": {
+        "type": "boolean"
+      },
+      "state": {
+        "type": "string",
+        "enum": [
+          "healthy",
+          "error",
+          "in-flight",
+          "corrupt",
+          "not-a-store",
+          "invalid",
+          "unsupported"
+        ]
+      },
+      "depth": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "enum": [
+          "structural",
+          "deep",
+          null
+        ]
+      },
+      "path": {
+        "type": "string"
+      },
+      "effective_path": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "relocated": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "sharing_scope": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "enum": [
+          "shared-local",
+          "process-private-disk",
+          "process-memory",
+          null
+        ]
+      },
+      "descriptor": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "ref": "shared_objects.descriptor"
+      },
+      "checks": {
+        "type": "object",
+        "ref": "shared_objects.checks"
+      },
+      "error": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "ref": "shared_objects.error"
+      }
+    },
+    "state_matrix": {
+      "healthy": {
+        "exit_code": 0,
+        "ok": true,
+        "state": "healthy",
+        "depth": [
+          "structural",
+          "deep",
+          null
+        ],
+        "effective_path_type": "string",
+        "relocated_type": "boolean",
+        "sharing_scope_type": "string",
+        "descriptor": "object",
+        "checks_policy": "populated_per_depth_and_flags",
+        "error": null
+      },
+      "error": {
+        "exit_code": 1,
+        "ok": false,
+        "state": "error",
+        "depth": [
+          "structural",
+          "deep",
+          null
+        ],
+        "effective_path_type": [
+          "string",
+          "null"
+        ],
+        "relocated_type": [
+          "boolean",
+          "null"
+        ],
+        "sharing_scope_type": [
+          "string",
+          "null"
+        ],
+        "descriptor": [
+          "object",
+          "null"
+        ],
+        "checks_policy": "all_six_null",
+        "error": {
+          "required_code_source": "operational_taxonomy",
+          "required_name_source": "operational_taxonomy"
+        }
+      },
+      "in-flight": {
+        "exit_code": 2,
+        "ok": false,
+        "state": "in-flight",
+        "depth": [
+          "structural",
+          "deep"
+        ],
+        "effective_path_type": [
+          "string",
+          "null"
+        ],
+        "relocated_type": [
+          "boolean",
+          "null"
+        ],
+        "sharing_scope_type": [
+          "string",
+          "null"
+        ],
+        "descriptor": null,
+        "checks_policy": "all_six_null",
+        "error": {
+          "code": "STORE_IN_FLIGHT",
+          "name": "StoreInFlightError",
+          "details": {}
+        }
+      },
+      "corrupt": {
+        "exit_code": 3,
+        "ok": false,
+        "state": "corrupt",
+        "depth": [
+          "structural",
+          "deep"
+        ],
+        "effective_path_type": "string",
+        "relocated_type": "boolean",
+        "sharing_scope_type": [
+          "string",
+          "null"
+        ],
+        "descriptor": "object",
+        "checks_policy": "evaluated_populated_unevaluated_null",
+        "error": {
+          "code": "CORRUPT_STORE",
+          "name": "CorruptStoreError",
+          "details": {}
+        }
+      },
+      "not-a-store": {
+        "exit_code": 4,
+        "ok": false,
+        "state": "not-a-store",
+        "depth": [
+          "structural",
+          "deep"
+        ],
+        "effective_path_type": [
+          "string",
+          "null"
+        ],
+        "relocated_type": [
+          "boolean",
+          "null"
+        ],
+        "sharing_scope_type": null,
+        "descriptor": null,
+        "checks_policy": "all_six_null",
+        "error": {
+          "code": "NOT_A_STORE",
+          "name": "NotAStoreError",
+          "details": {}
+        }
+      },
+      "invalid": {
+        "exit_code": 4,
+        "ok": false,
+        "state": "invalid",
+        "depth": [
+          "structural",
+          "deep"
+        ],
+        "effective_path_type": [
+          "string",
+          "null"
+        ],
+        "relocated_type": [
+          "boolean",
+          "null"
+        ],
+        "sharing_scope_type": null,
+        "descriptor": null,
+        "checks_policy": "all_six_null",
+        "error": {
+          "code": "INVALID_DESCRIPTOR",
+          "name": "InvalidDescriptorError",
+          "details": {}
+        }
+      },
+      "unsupported": {
+        "exit_code": 4,
+        "ok": false,
+        "state": "unsupported",
+        "depth": [
+          "structural",
+          "deep"
+        ],
+        "effective_path_type": [
+          "string",
+          "null"
+        ],
+        "relocated_type": [
+          "boolean",
+          "null"
+        ],
+        "sharing_scope_type": null,
+        "descriptor": null,
+        "checks_policy": "all_six_null",
+        "error": {
+          "code": "UNSUPPORTED_FORMAT",
+          "name": "UnsupportedFormatError",
+          "required_details_keys": [
+            "format"
+          ]
+        }
+      }
+    }
+  },
+  "commands": {
+    "info": {
+      "cli_usage": "fsqlite info <dir> --json",
+      "extends": "store_command_base_envelope",
+      "read_only": true,
+      "zero_writes_on_snapshot": true,
+      "header_only_fallback_on_disallowed_wal_mount_or_sqlite": true,
+      "fixed_depth": "structural",
+      "healthy_checks": {
+        "verified_checksums": false,
+        "verified_sqlite_integrity": false,
+        "verified_blobs": null,
+        "foreign_key_violations": null,
+        "present_snapshots": null,
+        "reclaimed_snapshots": null
+      },
+      "additional_fields": {
+        "sqlite_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_version": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "wal_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Byte length of data.sqlite-wal on wal stores; null on snapshot stores or non-healthy states."
+        },
+        "head_version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "description": "Current committed generation H on snapshot stores; null on wal stores or non-healthy states."
+        },
+        "revision": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Current fsqlite_revision tuple on wal stores when opened; null on snapshot stores or header-only fallback.",
+          "fields": {
+            "epoch": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "vacuum_state": {
+              "type": "integer",
+              "enum": [
+                0,
+                1
+              ]
+            }
+          }
+        },
+        "mount": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "ref": "shared_objects.mount"
+        },
+        "diagnostics": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Reports disallowed mount or SQLite < 3.51.3 violations explicitly during header-only fallback without opening live WAL."
+        }
+      }
+    },
+    "validate": {
+      "cli_usage": "fsqlite validate <dir> [--deep] [--blobs] --json",
+      "extends": "store_command_base_envelope",
+      "read_only": true,
+      "zero_writes_on_snapshot": true,
+      "spec_refs": [
+        "A22",
+        "C11",
+        "C13",
+        "C14",
+        "C17",
+        "D6"
+      ],
+      "flag_combinations": [
+        {
+          "id": "validate-structural",
+          "flags": [],
+          "deep": false,
+          "blobs": false,
+          "applicable_blobs_modes": [
+            "none",
+            "cache",
+            "cas",
+            "projection"
+          ],
+          "expected_on_healthy": {
+            "exit_code": 0,
+            "ok": true,
+            "state": "healthy",
+            "depth": "structural",
+            "checks_by_engine": {
+              "wal": {
+                "verified_checksums": false,
+                "verified_sqlite_integrity": false,
+                "verified_blobs": null,
+                "foreign_key_violations": null,
+                "present_snapshots": null,
+                "reclaimed_snapshots": null
+              },
+              "snapshot": {
+                "verified_checksums": false,
+                "verified_sqlite_integrity": false,
+                "verified_blobs": null,
+                "foreign_key_violations": null,
+                "present_snapshots": null,
+                "reclaimed_snapshots": null
+              }
+            }
+          },
+          "notes": "Fast O(1) structural recognition only; bytes read must not scale linearly with database or snapshot size."
+        },
+        {
+          "id": "validate-deep",
+          "flags": [
+            "--deep"
+          ],
+          "deep": true,
+          "blobs": false,
+          "applicable_blobs_modes": [
+            "none",
+            "cache",
+            "cas",
+            "projection"
+          ],
+          "expected_on_healthy": {
+            "exit_code": 0,
+            "ok": true,
+            "state": "healthy",
+            "depth": "deep",
+            "checks_rules": {
+              "verified_checksums": {
+                "wal": null,
+                "snapshot": true
+              },
+              "verified_sqlite_integrity": true,
+              "verified_blobs": {
+                "cas": false,
+                "none": null,
+                "cache": null,
+                "projection": null
+              },
+              "foreign_key_violations": {
+                "type": "integer",
+                "minimum": 0,
+                "note": "Caller FK violations MUST be reported here without misclassifying storage as corrupt (exit 3)."
+              },
+              "present_snapshots": {
+                "wal": null,
+                "snapshot": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "reclaimed_snapshots": {
+                "wal": null,
+                "snapshot": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "notes": "Always validates fsqlite_blob_refs schema (registry_version == 1) and target table/column existence when blobs_mode == \"cas\", even without --blobs (C13). Verifies gap-free commits/1..H receipts, HEAD H, and all still-present historical snapshots < H while treating absent < H payloads as legally reclaimed (C11, C17)."
+        },
+        {
+          "id": "validate-deep-blobs-cas",
+          "flags": [
+            "--deep",
+            "--blobs"
+          ],
+          "deep": true,
+          "blobs": true,
+          "applicable_blobs_modes": [
+            "cas"
+          ],
+          "expected_on_healthy": {
+            "exit_code": 0,
+            "ok": true,
+            "state": "healthy",
+            "depth": "deep",
+            "checks_rules": {
+              "verified_checksums": {
+                "wal": null,
+                "snapshot": true
+              },
+              "verified_sqlite_integrity": true,
+              "verified_blobs": true,
+              "foreign_key_violations": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "present_snapshots": {
+                "wal": null,
+                "snapshot": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "reclaimed_snapshots": {
+                "wal": null,
+                "snapshot": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "notes": "Opens (O_NOFOLLOW, regular file) and verifies full SHA-256 of every blobs/cas/<h[0:2]>/<sha256> referenced via fsqlite_blob_refs across data.sqlite (wal) or HEAD and all present snapshots (snapshot)."
+        },
+        {
+          "id": "validate-deep-blobs-non-cas-rejected",
+          "flags": [
+            "--deep",
+            "--blobs"
+          ],
+          "deep": true,
+          "blobs": true,
+          "applicable_blobs_modes": [
+            "none",
+            "cache",
+            "projection"
+          ],
+          "expected_on_error": {
+            "exit_code": 1,
+            "ok": false,
+            "state": "error",
+            "depth": "deep",
+            "checks": "all_six_null",
+            "error": {
+              "code": "INVALID_ARGUMENT",
+              "name": "InvalidArgumentError"
+            }
+          },
+          "notes": "Fails closed with InvalidArgumentError (exit 1) when blobs_mode != \"cas\" (D6)."
+        },
+        {
+          "id": "validate-blobs-without-deep-rejected",
+          "flags": [
+            "--blobs"
+          ],
+          "deep": false,
+          "blobs": true,
+          "applicable_blobs_modes": [
+            "none",
+            "cache",
+            "cas",
+            "projection"
+          ],
+          "expected_on_error": {
+            "exit_code": 1,
+            "ok": false,
+            "state": "error",
+            "depth": null,
+            "descriptor": null,
+            "checks": "all_six_null",
+            "error": {
+              "code": "INVALID_ARGUMENT",
+              "name": "InvalidArgumentError"
+            }
+          },
+          "notes": "Unconditionally rejected with InvalidArgumentError (exit 1): --blobs requires --deep (D6)."
+        }
+      ]
+    },
+    "fsinspect": {
+      "cli_usage": "fsqlite fsinspect <path> --json",
+      "extends": null,
+      "read_only": true,
+      "zero_writes": true,
+      "spec_refs": [
+        "A16",
+        "A21",
+        "C12",
+        "C15",
+        "D7"
+      ],
+      "required_top_level_keys": [
+        "ok",
+        "path",
+        "resolved_ancestor",
+        "path_exists",
+        "mount",
+        "relocation",
+        "store",
+        "error"
+      ],
+      "field_types": {
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "resolved_ancestor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path_exists": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mount": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "ref": "shared_objects.mount"
+        },
+        "relocation": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required_keys": [
+            "would_relocate_wal_cache",
+            "effective_path",
+            "reloc_hash",
+            "sharing_scope"
+          ],
+          "fields": {
+            "would_relocate_wal_cache": {
+              "type": "boolean"
+            },
+            "effective_path": {
+              "type": "string"
+            },
+            "reloc_hash": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "sharing_scope": {
+              "type": "string",
+              "enum": [
+                "shared-local",
+                "process-private-disk",
+                "process-memory"
+              ]
+            }
+          }
+        },
+        "store": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Explicitly null when target is an empty directory or non-existent path; MAY carry read-only structural recognition summary when a store exists."
+        },
+        "error": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "ref": "shared_objects.error"
+        }
+      },
+      "outcomes": {
+        "mount_only_empty_or_missing": {
+          "exit_code": 0,
+          "ok": true,
+          "path_exists": [
+            true,
+            false
+          ],
+          "mount": "object",
+          "relocation": "object",
+          "store": null,
+          "error": null,
+          "notes": "Empty directory or non-existent child path under an existing ancestor MUST exit 0 with zero writes and store explicitly null (D7)."
+        },
+        "store_present": {
+          "exit_code": 0,
+          "ok": true,
+          "path_exists": true,
+          "mount": "object",
+          "relocation": "object",
+          "store": {
+            "type": "object",
+            "required_keys": [
+              "state",
+              "depth",
+              "descriptor",
+              "checks"
+            ],
+            "depth": "structural"
+          },
+          "error": null,
+          "notes": "Read-only structural recognition summary alongside mount and relocation metadata with zero writes."
+        },
+        "io_error": {
+          "exit_code": 1,
+          "ok": false,
+          "resolved_ancestor": null,
+          "path_exists": null,
+          "mount": null,
+          "relocation": null,
+          "store": null,
+          "error": {
+            "code": "IO_ERROR",
+            "name": "IoError"
+          },
+          "notes": "OS/I/O error (for example EACCES inspecting ancestors) exits 1 with mount, relocation, and store explicitly null."
+        }
+      }
+    },
+    "stats": {
+      "cli_usage": "fsqlite stats <dir> --json",
+      "extends": "store_command_base_envelope",
+      "read_only": true,
+      "zero_writes_on_snapshot": true,
+      "depth_on_healthy": [
+        "structural",
+        null
+      ],
+      "additional_fields": {
+        "stats": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Explicitly null on non-healthy states; populated object on exit 0.",
+          "required_keys": [
+            "page_size",
+            "page_count",
+            "freelist_count",
+            "db_bytes",
+            "wal_bytes",
+            "wal_soft_limit_bytes",
+            "snapshot_count",
+            "receipt_count",
+            "blobs_cas_count",
+            "blobs_cas_bytes",
+            "blobs_cache_count",
+            "blobs_cache_bytes"
+          ],
+          "fields": {
+            "page_size": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 512
+            },
+            "page_count": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "freelist_count": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "db_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "wal_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Null for snapshot stores."
+            },
+            "wal_soft_limit_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "const_when_wal": 67108864,
+              "description": "64 MiB (67108864) soft target for wal stores; null for snapshot stores."
+            },
+            "snapshot_count": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Present snapshot payload count for snapshot stores; null for wal stores."
+            },
+            "receipt_count": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Gap-free commits/<12-digit>.json receipt count for snapshot stores; null for wal stores."
+            },
+            "blobs_cas_count": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "blobs_cas_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "blobs_cache_count": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "blobs_cache_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "doctor": {
+      "cli_usage": "fsqlite doctor <dir> --json",
+      "extends": "store_command_base_envelope",
+      "read_only": true,
+      "zero_writes_on_snapshot": true,
+      "header_only_fallback_on_disallowed_wal_mount_or_sqlite": true,
+      "fixed_depth": "structural",
+      "additional_fields": {
+        "mount": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "ref": "shared_objects.mount"
+        },
+        "sqlite_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sqlite_version_supported": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "True when linked SQLite >= 3.51.3 (or explicitly attested vendor backport)."
+        },
+        "locks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required_keys": [
+              "name",
+              "stale",
+              "token",
+              "host",
+              "pid"
+            ]
+          },
+          "description": "Read-only inspection of locks/<name>.lock/ entries without creating clock probe files."
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required_keys": [
+              "severity",
+              "code",
+              "message",
+              "hint"
+            ]
+          }
+        }
+      }
+    },
+    "compact": {
+      "cli_usage": "fsqlite compact <dir> [--vacuum] --json",
+      "extends": "store_command_base_envelope",
+      "read_only": false,
+      "depth_on_healthy": null,
+      "spec_refs": [
+        "A15",
+        "A20",
+        "B7",
+        "C7"
+      ],
+      "additional_fields": {
+        "compact": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Explicitly null on failure; populated on exit 0.",
+          "required_keys": [
+            "vacuum",
+            "optimize_ran",
+            "checkpoint",
+            "checkpoint_complete",
+            "db_bytes",
+            "wal_bytes",
+            "epoch_rotated",
+            "vacuum_state"
+          ],
+          "fields": {
+            "vacuum": {
+              "type": "boolean"
+            },
+            "optimize_ran": {
+              "type": "boolean",
+              "description": "PRAGMA optimize MUST run before PRAGMA wal_checkpoint(TRUNCATE)."
+            },
+            "checkpoint": {
+              "type": "object",
+              "required_keys": [
+                "busy",
+                "log",
+                "checkpointed"
+              ],
+              "fields": {
+                "busy": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "log": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "checkpointed": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "checkpoint_complete": {
+              "type": "boolean",
+              "description": "MUST equal (checkpoint.busy == 0 and checkpoint.checkpointed == checkpoint.log)."
+            },
+            "db_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "wal_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "epoch_rotated": {
+              "type": "boolean",
+              "description": "True when vacuum=True rotated fsqlite_revision.epoch pre- and post-VACUUM."
+            },
+            "vacuum_state": {
+              "type": "integer",
+              "enum": [
+                0,
+                1
+              ],
+              "description": "0 on clean completion; remains 1 if VACUUM failed or crashed mid-run."
+            }
+          }
+        }
+      }
+    },
+    "gc": {
+      "cli_usage": "fsqlite gc <dir> [--apply] [--dry-run] [--quiescent] [--retain <N>] --json",
+      "extends": "store_command_base_envelope",
+      "depth_on_healthy": null,
+      "spec_refs": [
+        "A4",
+        "A5",
+        "A8",
+        "C1",
+        "C2",
+        "C5",
+        "C6",
+        "C17",
+        "D3",
+        "D4",
+        "D5",
+        "D8"
+      ],
+      "defaults": {
+        "dry_run": true,
+        "quiescent": false,
+        "retain": 2
+      },
+      "flag_modes": [
+        {
+          "id": "gc-default-dry-run",
+          "flags": [],
+          "effective_dry_run": true,
+          "effective_quiescent": false,
+          "expected_exit_code": 0,
+          "deletions_allowed": false,
+          "notes": "Bare gc MUST default to dry_run=true, quiescent=false and perform zero deletions (D3)."
+        },
+        {
+          "id": "gc-explicit-dry-run",
+          "flags": [
+            "--dry-run"
+          ],
+          "effective_dry_run": true,
+          "effective_quiescent": false,
+          "expected_exit_code": 0,
+          "deletions_allowed": false,
+          "notes": "Inspects and reports reclaimable candidates with zero deletions."
+        },
+        {
+          "id": "gc-destructive-without-quiescent-rejected",
+          "flags": [
+            "--apply"
+          ],
+          "effective_dry_run": false,
+          "effective_quiescent": false,
+          "expected_exit_code": 1,
+          "deletions_allowed": false,
+          "expected_error": {
+            "code": "QUIESCENCE_REQUIRED",
+            "name": "QuiescenceRequiredError"
+          },
+          "notes": "Destructive execution without --quiescent MUST fail closed with QuiescenceRequiredError (exit 1) and perform zero deletions on BOTH wal and snapshot stores (C2, C6, D4, D8)."
+        },
+        {
+          "id": "gc-destructive-quiescent",
+          "flags": [
+            "--apply",
+            "--quiescent"
+          ],
+          "effective_dry_run": false,
+          "effective_quiescent": true,
+          "expected_exit_code": 0,
+          "deletions_allowed": true,
+          "notes": "Verifies sync_dir(commits/) + sync_dir(snapshots/), HEAD/protected snapshot SHA-256 + quick_check, and fsqlite_blob_refs BEFORE any deletion; retains gap-free commits/1..H permanently and sweeps historical snapshots < max(1, H - retain + 1), final-name orphans, unreferenced blobs/cas/, and abandoned locks/.tmp-* / *.tmp-*."
+        },
+        {
+          "id": "gc-invalid-retain-zero",
+          "flags": [
+            "--retain",
+            "0"
+          ],
+          "expected_exit_code": 1,
+          "deletions_allowed": false,
+          "expected_error": {
+            "code": "INVALID_ARGUMENT",
+            "name": "InvalidArgumentError"
+          },
+          "notes": "retain < 1 MUST fail closed with InvalidArgumentError (exit 1)."
+        }
+      ],
+      "additional_fields": {
+        "gc": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Explicitly null on operational/corruption errors; populated on exit 0.",
+          "required_keys": [
+            "dry_run",
+            "quiescent",
+            "retain",
+            "reclaimable_snapshots",
+            "reclaimable_orphans",
+            "reclaimable_blobs",
+            "reclaimable_staging",
+            "deleted_snapshots",
+            "deleted_orphans",
+            "deleted_blobs",
+            "deleted_staging",
+            "retained_receipts"
+          ],
+          "fields": {
+            "dry_run": {
+              "type": "boolean"
+            },
+            "quiescent": {
+              "type": "boolean"
+            },
+            "retain": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "reclaimable_snapshots": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reclaimable_orphans": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reclaimable_blobs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reclaimable_staging": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "deleted_snapshots": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "deleted_orphans": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "deleted_blobs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "deleted_staging": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "retained_receipts": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Gap-free commits/1..H count retained on snapshot stores; null on wal stores."
+            }
+          }
+        }
+      }
+    },
+    "seal": {
+      "cli_usage": "fsqlite seal <dir> <dest> --json",
+      "extends": "store_command_base_envelope",
+      "depth_on_healthy": null,
+      "zero_writes_on_snapshot_source": true,
+      "spec_refs": [
+        "A5",
+        "A10"
+      ],
+      "additional_fields": {
+        "seal": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Explicitly null on failure; populated on exit 0.",
+          "required_keys": [
+            "dest",
+            "export_scope",
+            "has_external_blobs",
+            "bytes",
+            "foreign_key_violations",
+            "warnings"
+          ],
+          "fields": {
+            "dest": {
+              "type": "string"
+            },
+            "export_scope": {
+              "type": "string",
+              "const": "database-only"
+            },
+            "has_external_blobs": {
+              "type": "boolean",
+              "description": "MUST equal (descriptor.blobs_mode == \"cas\")."
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "foreign_key_violations": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "MUST contain at least one warning diagnostic when has_external_blobs is true."
+            }
+          }
+        }
+      }
+    }
+  }
+}

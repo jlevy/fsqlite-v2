@@ -1,0 +1,3339 @@
+"""Executable state-machine protocol model for fsqlite f2.0.
+
+Models five hardened f2.0 protocols over an explicit crash-consistent virtual
+POSIX filesystem (``CrashableFS``) that separates visibility, durability, and
+acknowledgement:
+
+1. Store initialization, immutable ``init.intent.json``, and Gen-1 CAS
+   (``A11``, ``B2``, ``C4``, ``D1``, ``D2``).
+2. ``snapshot`` irrevocable ``link(2)`` CAS commits (``A1``, ``A2``, ``A7``, ``C5``).
+3. ``inbox/`` coalescing, fast-path unlink, and durable pruning (``C1``).
+4. Advisory ``DirLock`` atomic publication, token-scoped release/reclaim,
+   post-rename sync reconciliation, and ``local_locks`` rules (``A4``, ``B3``,
+   ``C10``, ``D5``).
+5. ``CasBlobs`` dual-path durability and quiescent GC (``A5``, ``A6``, ``C2``, ``C5``).
+
+Pure Python standard library only (Python >= 3.11).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+FORMAT_VERSION = "f2.0"
+APP_ID = 1179865420  # 0x4653514C ("FSQL")
+COMMIT_RE = re.compile(r"^([0-9]{12})\.json$")
+OWNER_RE = re.compile(r"^owner-([A-Za-z0-9._-]+)\.json$")
+SNAP_RE = re.compile(r"^([0-9]{12})-([A-Za-z0-9._-]+)\.sqlite$")
+SHARD_RE = re.compile(r"^[0-9a-f]{2}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+# ---------------------------------------------------------------------------
+# Typed errors (matching docs/format-spec.md error taxonomy)
+# ---------------------------------------------------------------------------
+
+
+class ModelError(Exception):
+    code: str = "MODEL_ERROR"
+
+
+class StoreAlreadyExistsError(ModelError):
+    code = "STORE_ALREADY_EXISTS"
+
+
+class StoreConfigConflictError(ModelError):
+    code = "STORE_CONFIG_CONFLICT"
+
+
+class WriteConflictError(ModelError):
+    code = "WRITE_CONFLICT"
+
+
+class CommitOutcomeUnknownError(ModelError):
+    code = "COMMIT_OUTCOME_UNKNOWN"
+
+    def __init__(self, attempt_id: str, version: int, message: str = "") -> None:
+        self.attempt_id = attempt_id
+        self.version = version
+        super().__init__(
+            message or f"Indeterminate commit outcome for version {version} ({attempt_id})"
+        )
+
+
+class CorruptStoreError(ModelError):
+    code = "CORRUPT_STORE"
+
+
+class QuiescenceRequiredError(ModelError):
+    code = "QUIESCENCE_REQUIRED"
+
+
+class LockTimeoutError(ModelError):
+    code = "LOCK_TIMEOUT"
+
+
+class InvalidArgumentError(ModelError):
+    code = "INVALID_ARGUMENT"
+
+
+class IoError(ModelError):
+    code = "IO_ERROR"
+
+    def __init__(self, errno: str, message: str = "") -> None:
+        self.errno = errno
+        super().__init__(message or f"I/O error ({errno})")
+
+
+class FSError(OSError):
+    """Low-level POSIX error raised by CrashableFS."""
+
+    def __init__(self, code: str, path: str = "") -> None:
+        self.code = code
+        self.path = path
+        super().__init__(f"{code}: {path}" if path else code)
+
+
+# ---------------------------------------------------------------------------
+# Explicit Outcomes & Protocol Events (Visibility / Durability / Ack)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Ack:
+    version: int | None = None
+    value: Any = None
+
+
+@dataclass(frozen=True)
+class OutcomeUnknown:
+    attempt_id: str
+    version: int
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class Conflict:
+    reason: str
+    error_code: str = "WRITE_CONFLICT"
+
+
+@dataclass(frozen=True)
+class ErrorOutcome:
+    error_code: str
+    error_type: str
+    message: str
+
+
+Outcome = Ack | OutcomeUnknown | Conflict | ErrorOutcome
+
+
+@dataclass(frozen=True)
+class VisibilityEvent:
+    op: str
+    path: str
+    actor: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class DurabilityEvent:
+    op: str
+    path: str
+    actor: str = ""
+
+
+@dataclass(frozen=True)
+class AckEvent:
+    actor: str
+    protocol: str
+    outcome: Outcome
+
+
+ProtocolEvent = VisibilityEvent | DurabilityEvent | AckEvent
+
+
+# ---------------------------------------------------------------------------
+# Crash-Consistent Virtual POSIX Filesystem (CrashableFS)
+# ---------------------------------------------------------------------------
+
+
+def norm_path(path: str) -> str:
+    if not path or path == "/":
+        return "/"
+    parts = [p for p in path.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise FSError("EINVAL", path)
+    return "/" + "/".join(parts)
+
+
+def split_path(path: str) -> tuple[str, str]:
+    p = norm_path(path)
+    if p == "/":
+        raise FSError("EINVAL", path)
+    idx = p.rfind("/")
+    parent = "/" if idx == 0 else p[:idx]
+    return parent, p[idx + 1 :]
+
+
+@dataclass
+class FileState:
+    ino: int
+    data: bytes
+    mtime_ms: int
+
+    def copy(self) -> FileState:
+        return FileState(self.ino, self.data, self.mtime_ms)
+
+
+@dataclass
+class DirState:
+    ino: int
+    entries: dict[str, int] = field(default_factory=dict)
+
+    def copy(self) -> DirState:
+        return DirState(self.ino, dict(self.entries))
+
+
+@dataclass
+class FSState:
+    files: dict[int, FileState] = field(default_factory=dict)
+    dirs: dict[int, DirState] = field(default_factory=lambda: {1: DirState(1, {})})
+    root_ino: int = 1
+    clock_ms: int = 1_000_000
+
+    def copy(self) -> FSState:
+        return FSState(
+            files={k: v.copy() for k, v in self.files.items()},
+            dirs={k: v.copy() for k, v in self.dirs.items()},
+            root_ino=self.root_ino,
+            clock_ms=self.clock_ms,
+        )
+
+    def prune_unreachable(self) -> None:
+        reachable_dirs: set[int] = set()
+        reachable_files: set[int] = set()
+        stack = [self.root_ino]
+        while stack:
+            d_ino = stack.pop()
+            if d_ino in reachable_dirs or d_ino not in self.dirs:
+                continue
+            reachable_dirs.add(d_ino)
+            for child_ino in self.dirs[d_ino].entries.values():
+                if child_ino in self.dirs:
+                    stack.append(child_ino)
+                elif child_ino in self.files:
+                    reachable_files.add(child_ino)
+        self.dirs = {k: v for k, v in self.dirs.items() if k in reachable_dirs}
+        self.files = {k: v for k, v in self.files.items() if k in reachable_files}
+
+    def canonical_key(self) -> tuple[Any, ...]:
+        """Hashable canonical representation of the reachable directory tree."""
+        out: list[tuple[str, str, bytes | None]] = []
+
+        def walk(d_ino: int, prefix: str) -> None:
+            d = self.dirs[d_ino]
+            for name in sorted(d.entries):
+                child_ino = d.entries[name]
+                full = f"{prefix}/{name}" if prefix else f"/{name}"
+                if child_ino in self.dirs:
+                    out.append((full, "D", None))
+                    walk(child_ino, full)
+                elif child_ino in self.files:
+                    out.append((full, "F", self.files[child_ino].data))
+
+        walk(self.root_ino, "")
+        return tuple(out)
+
+
+@dataclass
+class WriteFileOp:
+    op_id: int
+    ino: int
+    data: bytes
+    mtime_ms: int
+    durable: bool = False
+
+    def copy(self) -> WriteFileOp:
+        return WriteFileOp(self.op_id, self.ino, self.data, self.mtime_ms, self.durable)
+
+    def is_fully_durable(self) -> bool:
+        return self.durable
+
+
+@dataclass
+class TouchFileOp:
+    op_id: int
+    ino: int
+    mtime_ms: int
+    durable: bool = False
+
+    def copy(self) -> TouchFileOp:
+        return TouchFileOp(self.op_id, self.ino, self.mtime_ms, self.durable)
+
+    def is_fully_durable(self) -> bool:
+        return self.durable
+
+
+@dataclass
+class AddDirEntryOp:
+    op_id: int
+    dir_ino: int
+    name: str
+    target_ino: int
+    is_dir: bool
+    mtime_ms: int
+    durable: bool = False
+
+    def copy(self) -> AddDirEntryOp:
+        return AddDirEntryOp(
+            self.op_id,
+            self.dir_ino,
+            self.name,
+            self.target_ino,
+            self.is_dir,
+            self.mtime_ms,
+            self.durable,
+        )
+
+    def is_fully_durable(self) -> bool:
+        return self.durable
+
+
+@dataclass
+class RemoveDirEntryOp:
+    op_id: int
+    dir_ino: int
+    name: str
+    expected_ino: int
+    is_dir: bool
+    durable: bool = False
+
+    def copy(self) -> RemoveDirEntryOp:
+        return RemoveDirEntryOp(
+            self.op_id,
+            self.dir_ino,
+            self.name,
+            self.expected_ino,
+            self.is_dir,
+            self.durable,
+        )
+
+    def is_fully_durable(self) -> bool:
+        return self.durable
+
+
+@dataclass
+class RenameSameDirOp:
+    op_id: int
+    dir_ino: int
+    old_name: str
+    new_name: str
+    target_ino: int
+    durable: bool = False
+
+    def copy(self) -> RenameSameDirOp:
+        return RenameSameDirOp(
+            self.op_id,
+            self.dir_ino,
+            self.old_name,
+            self.new_name,
+            self.target_ino,
+            self.durable,
+        )
+
+    def is_fully_durable(self) -> bool:
+        return self.durable
+
+
+@dataclass
+class RenameCrossDirOp:
+    op_id: int
+    src_dir_ino: int
+    src_name: str
+    dst_dir_ino: int
+    dst_name: str
+    target_ino: int
+    is_dir: bool
+    mtime_ms: int
+    src_durable: bool = False
+    dst_durable: bool = False
+
+    def copy(self) -> RenameCrossDirOp:
+        return RenameCrossDirOp(
+            self.op_id,
+            self.src_dir_ino,
+            self.src_name,
+            self.dst_dir_ino,
+            self.dst_name,
+            self.target_ino,
+            self.is_dir,
+            self.mtime_ms,
+            self.src_durable,
+            self.dst_durable,
+        )
+
+    def is_fully_durable(self) -> bool:
+        return self.src_durable and self.dst_durable
+
+
+PendingOp = (
+    WriteFileOp
+    | TouchFileOp
+    | AddDirEntryOp
+    | RemoveDirEntryOp
+    | RenameSameDirOp
+    | RenameCrossDirOp
+)
+
+
+@dataclass
+class FaultRule:
+    """One-shot or repeatable fault injection rule on CrashableFS."""
+
+    op: Literal[
+        "link",
+        "rename",
+        "sync_dir",
+        "sync_file",
+        "read_file",
+        "unlink",
+    ]
+    path_contains: str
+    kind: Literal[
+        "io_error",
+        "lost_reply_io",
+        "lost_reply_eexist",
+        "eopnotsupp",
+    ] = "io_error"
+    errno: str = "EIO"
+    remaining: int = 1
+    skip: int = 0
+
+    def matches(self, op: str, path: str) -> bool:
+        if self.op != op or self.remaining <= 0:
+            return False
+        if self.path_contains and self.path_contains not in path:
+            return False
+        if self.skip > 0:
+            self.skip -= 1
+            return False
+        self.remaining -= 1
+        return True
+
+
+def _apply_op(state: FSState, op: PendingOp, *, apply_src: bool = True, apply_dst: bool = True) -> None:
+    if isinstance(op, WriteFileOp):
+        state.files[op.ino] = FileState(op.ino, op.data, op.mtime_ms)
+    elif isinstance(op, TouchFileOp):
+        if op.ino in state.files:
+            state.files[op.ino].mtime_ms = op.mtime_ms
+    elif isinstance(op, AddDirEntryOp):
+        parent = state.dirs.get(op.dir_ino)
+        if parent is None:
+            return
+        if op.is_dir:
+            state.dirs.setdefault(op.target_ino, DirState(op.target_ino, {}))
+        else:
+            state.files.setdefault(op.target_ino, FileState(op.target_ino, b"", op.mtime_ms))
+        parent.entries[op.name] = op.target_ino
+    elif isinstance(op, RemoveDirEntryOp):
+        parent = state.dirs.get(op.dir_ino)
+        if parent is None:
+            return
+        if parent.entries.get(op.name) != op.expected_ino:
+            return
+        if op.is_dir:
+            child = state.dirs.get(op.expected_ino)
+            if child is not None and child.entries:
+                return
+        del parent.entries[op.name]
+    elif isinstance(op, RenameSameDirOp):
+        parent = state.dirs.get(op.dir_ino)
+        if parent is None:
+            return
+        if parent.entries.get(op.old_name) != op.target_ino:
+            return
+        existing = parent.entries.get(op.new_name)
+        if existing is not None and existing in state.dirs and state.dirs[existing].entries:
+            return
+        del parent.entries[op.old_name]
+        parent.entries[op.new_name] = op.target_ino
+    elif isinstance(op, RenameCrossDirOp):
+        src_parent = state.dirs.get(op.src_dir_ino)
+        dst_parent = state.dirs.get(op.dst_dir_ino)
+        src_present = src_parent is not None and src_parent.entries.get(op.src_name) == op.target_ino
+        if apply_dst and dst_parent is not None and src_present:
+            if op.is_dir:
+                state.dirs.setdefault(op.target_ino, DirState(op.target_ino, {}))
+            else:
+                state.files.setdefault(op.target_ino, FileState(op.target_ino, b"", op.mtime_ms))
+            dst_parent.entries[op.dst_name] = op.target_ino
+        if apply_src and src_parent is not None and src_present:
+            del src_parent.entries[op.src_name]
+
+
+class CrashableFS:
+    """Virtual POSIX filesystem separating live visibility from synced durability.
+
+    Mutations immediately update ``_live`` and append a ``PendingOp``.
+    ``sync_file`` and ``sync_dir`` mark matching ops durable.
+    ``crash_variants()`` explores power-loss states where any subset of
+    unsynced ops is independently retained or dropped.
+    """
+
+    def __init__(self, *, local_locks: bool = True, clock_ms: int = 1_000_000) -> None:
+        self.local_locks = local_locks
+        self._base = FSState(clock_ms=clock_ms)
+        self._live = self._base.copy()
+        self._next_ino = 2
+        self._next_op_id = 1
+        self._ops: list[PendingOp] = []
+        self.faults: list[FaultRule] = []
+        self.events: list[ProtocolEvent] = []
+
+    def clone(self) -> CrashableFS:
+        fs = CrashableFS(local_locks=self.local_locks, clock_ms=self._live.clock_ms)
+        fs._base = self._base.copy()
+        fs._live = self._live.copy()
+        fs._next_ino = self._next_ino
+        fs._next_op_id = self._next_op_id
+        fs._ops = [op.copy() for op in self._ops]
+        fs.faults = [
+            FaultRule(r.op, r.path_contains, r.kind, r.errno, r.remaining, r.skip)
+            for r in self.faults
+        ]
+        fs.events = list(self.events)
+        return fs
+
+    @classmethod
+    def _from_crashed_state(cls, state: FSState, *, local_locks: bool) -> CrashableFS:
+        state.prune_unreachable()
+        fs = cls(local_locks=local_locks, clock_ms=state.clock_ms)
+        fs._base = state.copy()
+        fs._live = state.copy()
+        max_ino = max(
+            [1, *state.files.keys(), *state.dirs.keys()],
+        )
+        fs._next_ino = max_ino + 1
+        return fs
+
+    def add_fault(self, rule: FaultRule) -> None:
+        self.faults.append(rule)
+
+    def _match_fault(self, op: str, path: str) -> FaultRule | None:
+        for rule in self.faults:
+            if rule.matches(op, path):
+                return rule
+        return None
+
+    def _alloc_ino(self) -> int:
+        ino = self._next_ino
+        self._next_ino += 1
+        return ino
+
+    def _alloc_op_id(self) -> int:
+        oid = self._next_op_id
+        self._next_op_id += 1
+        return oid
+
+    def _compact_durable_prefix(self) -> None:
+        idx = 0
+        while idx < len(self._ops) and self._ops[idx].is_fully_durable():
+            _apply_op(self._base, self._ops[idx])
+            idx += 1
+        if idx > 0:
+            self._ops = self._ops[idx:]
+
+    def record_ack(self, actor: str, protocol: str, outcome: Outcome) -> None:
+        self.events.append(AckEvent(actor=actor, protocol=protocol, outcome=outcome))
+
+    # --- Clock ---
+
+    def fs_now_ms(self) -> int:
+        return self._live.clock_ms
+
+    def advance_clock(self, delta_ms: int) -> None:
+        self._live.clock_ms += delta_ms
+        self._base.clock_ms = self._live.clock_ms
+
+    # --- Lookup helpers ---
+
+    def _resolve_ino(self, path: str) -> int | None:
+        p = norm_path(path)
+        if p == "/":
+            return self._live.root_ino
+        cur = self._live.root_ino
+        for part in p[1:].split("/"):
+            d = self._live.dirs.get(cur)
+            if d is None:
+                return None
+            nxt = d.entries.get(part)
+            if nxt is None:
+                return None
+            cur = nxt
+        return cur
+
+    def exists(self, path: str) -> bool:
+        return self._resolve_ino(path) is not None
+
+    def is_file(self, path: str) -> bool:
+        ino = self._resolve_ino(path)
+        return ino is not None and ino in self._live.files
+
+    def is_dir(self, path: str) -> bool:
+        ino = self._resolve_ino(path)
+        return ino is not None and ino in self._live.dirs
+
+    def listdir(self, path: str) -> list[str]:
+        ino = self._resolve_ino(path)
+        if ino is None:
+            raise FSError("ENOENT", path)
+        d = self._live.dirs.get(ino)
+        if d is None:
+            raise FSError("ENOTDIR", path)
+        return sorted(d.entries.keys())
+
+    def stat_mtime_ms(self, path: str) -> int:
+        ino = self._resolve_ino(path)
+        if ino is None:
+            raise FSError("ENOENT", path)
+        f = self._live.files.get(ino)
+        if f is None:
+            raise FSError("EISDIR", path)
+        return f.mtime_ms
+
+    def read_file(self, path: str) -> bytes:
+        p = norm_path(path)
+        fault = self._match_fault("read_file", p)
+        if fault is not None:
+            raise IoError(fault.errno, f"Injected read error on {p}")
+        ino = self._resolve_ino(p)
+        if ino is None:
+            raise FSError("ENOENT", p)
+        f = self._live.files.get(ino)
+        if f is None:
+            raise FSError("EISDIR", p)
+        return f.data
+
+    def read_json(self, path: str) -> dict[str, Any]:
+        raw = self.read_file(path)
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise CorruptStoreError(f"Malformed JSON in {path}: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise CorruptStoreError(f"JSON root not object in {path}")
+        return obj
+
+    # --- Visible Mutations ---
+
+    def mkdir(self, path: str, *, actor: str = "") -> None:
+        p = norm_path(path)
+        parent_path, name = split_path(p)
+        parent_ino = self._resolve_ino(parent_path)
+        if parent_ino is None or parent_ino not in self._live.dirs:
+            raise FSError("ENOENT", parent_path)
+        parent = self._live.dirs[parent_ino]
+        if name in parent.entries:
+            raise FSError("EEXIST", p)
+        child_ino = self._alloc_ino()
+        op = AddDirEntryOp(
+            self._alloc_op_id(),
+            parent_ino,
+            name,
+            child_ino,
+            is_dir=True,
+            mtime_ms=self._live.clock_ms,
+        )
+        _apply_op(self._live, op)
+        self._ops.append(op)
+        self.events.append(VisibilityEvent("mkdir", p, actor))
+
+    def ensure_dir(self, path: str, *, actor: str = "", sync_parent: bool = True) -> bool:
+        """Create directory if absent; returns True if created."""
+        p = norm_path(path)
+        if self.is_dir(p):
+            return False
+        self.mkdir(p, actor=actor)
+        if sync_parent:
+            parent_path, _ = split_path(p)
+            self.sync_dir(parent_path, actor=actor)
+        return True
+
+    def write_file(
+        self,
+        path: str,
+        data: bytes,
+        *,
+        excl: bool = False,
+        actor: str = "",
+    ) -> None:
+        p = norm_path(path)
+        parent_path, name = split_path(p)
+        parent_ino = self._resolve_ino(parent_path)
+        if parent_ino is None or parent_ino not in self._live.dirs:
+            raise FSError("ENOENT", parent_path)
+        parent = self._live.dirs[parent_ino]
+        if name in parent.entries:
+            if excl:
+                raise FSError("EEXIST", p)
+            existing_ino = parent.entries[name]
+            if existing_ino in self._live.dirs:
+                raise FSError("EISDIR", p)
+            w_op = WriteFileOp(self._alloc_op_id(), existing_ino, data, self._live.clock_ms)
+            _apply_op(self._live, w_op)
+            self._ops.append(w_op)
+        else:
+            ino = self._alloc_ino()
+            w_op = WriteFileOp(self._alloc_op_id(), ino, data, self._live.clock_ms)
+            a_op = AddDirEntryOp(
+                self._alloc_op_id(),
+                parent_ino,
+                name,
+                ino,
+                is_dir=False,
+                mtime_ms=self._live.clock_ms,
+            )
+            _apply_op(self._live, w_op)
+            _apply_op(self._live, a_op)
+            self._ops.append(w_op)
+            self._ops.append(a_op)
+        self.events.append(VisibilityEvent("write", p, actor))
+
+    def write_json(self, path: str, obj: dict[str, Any], *, excl: bool = False, actor: str = "") -> None:
+        raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self.write_file(path, raw, excl=excl, actor=actor)
+
+    def touch(self, path: str, *, actor: str = "") -> None:
+        p = norm_path(path)
+        ino = self._resolve_ino(p)
+        if ino is None:
+            raise FSError("ENOENT", p)
+        if ino not in self._live.files:
+            raise FSError("EISDIR", p)
+        op = TouchFileOp(self._alloc_op_id(), ino, self._live.clock_ms)
+        _apply_op(self._live, op)
+        self._ops.append(op)
+        self.events.append(VisibilityEvent("touch", p, actor))
+
+    def link(self, src: str, dst: str, *, actor: str = "") -> None:
+        sp = norm_path(src)
+        dp = norm_path(dst)
+        fault = self._match_fault("link", dp)
+        if fault is not None and fault.kind in ("io_error", "eopnotsupp"):
+            errno = "EOPNOTSUPP" if fault.kind == "eopnotsupp" else fault.errno
+            raise IoError(errno, f"Injected link error on {dp}")
+        src_ino = self._resolve_ino(sp)
+        if src_ino is None:
+            raise FSError("ENOENT", sp)
+        if src_ino not in self._live.files:
+            raise FSError("EPERM", sp)
+        dst_parent_path, dst_name = split_path(dp)
+        dst_parent_ino = self._resolve_ino(dst_parent_path)
+        if dst_parent_ino is None or dst_parent_ino not in self._live.dirs:
+            raise FSError("ENOENT", dst_parent_path)
+        dst_parent = self._live.dirs[dst_parent_ino]
+        if dst_name in dst_parent.entries:
+            raise FSError("EEXIST", dp)
+        op = AddDirEntryOp(
+            self._alloc_op_id(),
+            dst_parent_ino,
+            dst_name,
+            src_ino,
+            is_dir=False,
+            mtime_ms=self._live.files[src_ino].mtime_ms,
+        )
+        _apply_op(self._live, op)
+        self._ops.append(op)
+        self.events.append(VisibilityEvent("link", dp, actor, detail=f"from={sp}"))
+        if fault is not None and fault.kind == "lost_reply_io":
+            raise IoError(fault.errno, f"Lost link reply ({fault.errno}) after linking {dp}")
+        if fault is not None and fault.kind == "lost_reply_eexist":
+            raise FSError("EEXIST", dp)
+
+    def rename(self, src: str, dst: str, *, actor: str = "") -> None:
+        sp = norm_path(src)
+        dp = norm_path(dst)
+        fault = self._match_fault("rename", dp)
+        if fault is not None and fault.kind == "io_error":
+            raise IoError(fault.errno, f"Injected rename error on {dp}")
+        src_parent_path, src_name = split_path(sp)
+        dst_parent_path, dst_name = split_path(dp)
+        src_parent_ino = self._resolve_ino(src_parent_path)
+        dst_parent_ino = self._resolve_ino(dst_parent_path)
+        if src_parent_ino is None or src_parent_ino not in self._live.dirs:
+            raise FSError("ENOENT", src_parent_path)
+        if dst_parent_ino is None or dst_parent_ino not in self._live.dirs:
+            raise FSError("ENOENT", dst_parent_path)
+        src_parent = self._live.dirs[src_parent_ino]
+        dst_parent = self._live.dirs[dst_parent_ino]
+        target_ino = src_parent.entries.get(src_name)
+        if target_ino is None:
+            raise FSError("ENOENT", sp)
+        is_dir = target_ino in self._live.dirs
+        existing_ino = dst_parent.entries.get(dst_name)
+        if existing_ino is not None:
+            if is_dir:
+                if existing_ino not in self._live.dirs:
+                    raise FSError("ENOTDIR", dp)
+                if self._live.dirs[existing_ino].entries:
+                    raise FSError("ENOTEMPTY", dp)
+            else:
+                if existing_ino in self._live.dirs:
+                    raise FSError("EISDIR", dp)
+        if src_parent_ino == dst_parent_ino:
+            op: PendingOp = RenameSameDirOp(
+                self._alloc_op_id(), src_parent_ino, src_name, dst_name, target_ino
+            )
+        else:
+            mtime = self._live.files[target_ino].mtime_ms if not is_dir else self._live.clock_ms
+            op = RenameCrossDirOp(
+                self._alloc_op_id(),
+                src_parent_ino,
+                src_name,
+                dst_parent_ino,
+                dst_name,
+                target_ino,
+                is_dir=is_dir,
+                mtime_ms=mtime,
+            )
+        _apply_op(self._live, op)
+        self._ops.append(op)
+        self.events.append(VisibilityEvent("rename", dp, actor, detail=f"from={sp}"))
+        if fault is not None and fault.kind == "lost_reply_io":
+            raise IoError(fault.errno, f"Lost rename reply ({fault.errno}) after renaming to {dp}")
+
+    def unlink(self, path: str, *, actor: str = "") -> None:
+        p = norm_path(path)
+        fault = self._match_fault("unlink", p)
+        if fault is not None and fault.kind == "io_error":
+            raise IoError(fault.errno, f"Injected unlink error on {p}")
+        parent_path, name = split_path(p)
+        parent_ino = self._resolve_ino(parent_path)
+        if parent_ino is None or parent_ino not in self._live.dirs:
+            raise FSError("ENOENT", parent_path)
+        parent = self._live.dirs[parent_ino]
+        target_ino = parent.entries.get(name)
+        if target_ino is None:
+            raise FSError("ENOENT", p)
+        if target_ino in self._live.dirs:
+            raise FSError("EISDIR", p)
+        op = RemoveDirEntryOp(self._alloc_op_id(), parent_ino, name, target_ino, is_dir=False)
+        _apply_op(self._live, op)
+        self._ops.append(op)
+        self.events.append(VisibilityEvent("unlink", p, actor))
+
+    def rmdir(self, path: str, *, actor: str = "") -> None:
+        p = norm_path(path)
+        parent_path, name = split_path(p)
+        parent_ino = self._resolve_ino(parent_path)
+        if parent_ino is None or parent_ino not in self._live.dirs:
+            raise FSError("ENOENT", parent_path)
+        parent = self._live.dirs[parent_ino]
+        target_ino = parent.entries.get(name)
+        if target_ino is None:
+            raise FSError("ENOENT", p)
+        if target_ino not in self._live.dirs:
+            raise FSError("ENOTDIR", p)
+        if self._live.dirs[target_ino].entries:
+            raise FSError("ENOTEMPTY", p)
+        op = RemoveDirEntryOp(self._alloc_op_id(), parent_ino, name, target_ino, is_dir=True)
+        _apply_op(self._live, op)
+        self._ops.append(op)
+        self.events.append(VisibilityEvent("rmdir", p, actor))
+
+    # --- Durability Barriers ---
+
+    def sync_file(self, path: str, *, actor: str = "") -> None:
+        p = norm_path(path)
+        fault = self._match_fault("sync_file", p)
+        if fault is not None:
+            raise IoError(fault.errno, f"Injected sync_file error on {p}")
+        ino = self._resolve_ino(p)
+        if ino is None:
+            raise FSError("ENOENT", p)
+        if ino not in self._live.files:
+            raise FSError("EISDIR", p)
+        for op in self._ops:
+            if isinstance(op, (WriteFileOp, TouchFileOp)) and op.ino == ino:
+                op.durable = True
+        self._compact_durable_prefix()
+        self.events.append(DurabilityEvent("sync_file", p, actor))
+
+    def sync_dir(self, path: str, *, actor: str = "") -> None:
+        p = norm_path(path)
+        fault = self._match_fault("sync_dir", p)
+        if fault is not None:
+            raise IoError(fault.errno, f"Injected sync_dir error on {p}")
+        dir_ino = self._resolve_ino(p)
+        if dir_ino is None:
+            raise FSError("ENOENT", p)
+        if dir_ino not in self._live.dirs:
+            raise FSError("ENOTDIR", p)
+        removed_dir_inos: set[int] = set()
+        for op in self._ops:
+            if isinstance(op, (AddDirEntryOp, RemoveDirEntryOp, RenameSameDirOp)):
+                if op.dir_ino == dir_ino:
+                    op.durable = True
+                    if isinstance(op, RemoveDirEntryOp) and op.is_dir:
+                        removed_dir_inos.add(op.expected_ino)
+            elif isinstance(op, RenameCrossDirOp):
+                if op.src_dir_ino == dir_ino:
+                    op.src_durable = True
+                if op.dst_dir_ino == dir_ino:
+                    op.dst_durable = True
+        while removed_dir_inos:
+            newly_removed: set[int] = set()
+            for op in self._ops:
+                if (
+                    isinstance(op, RemoveDirEntryOp)
+                    and not op.durable
+                    and op.dir_ino in removed_dir_inos
+                ):
+                    op.durable = True
+                    if op.is_dir:
+                        newly_removed.add(op.expected_ino)
+            removed_dir_inos = newly_removed
+        self._compact_durable_prefix()
+        self.events.append(DurabilityEvent("sync_dir", p, actor))
+
+    # --- Power-Loss Crash Exploration ---
+
+    def pending_unsynced_count(self) -> int:
+        count = 0
+        for op in self._ops:
+            if isinstance(op, RenameCrossDirOp):
+                if not op.src_durable:
+                    count += 1
+                if not op.dst_durable:
+                    count += 1
+            elif not op.is_fully_durable():
+                count += 1
+        return count
+
+    def crash_drop_all_unsynced(self) -> CrashableFS:
+        """Worst-case crash dropping every pending unsynced operation."""
+        state = self._base.copy()
+        for op in self._ops:
+            if isinstance(op, RenameCrossDirOp):
+                if op.src_durable or op.dst_durable:
+                    _apply_op(state, op, apply_src=op.src_durable, apply_dst=op.dst_durable)
+            elif op.is_fully_durable():
+                _apply_op(state, op)
+        return CrashableFS._from_crashed_state(state, local_locks=self.local_locks)
+
+    def crash_variants(self, *, max_exhaustive_bits: int = 12) -> list[CrashableFS]:
+        """Generate deduplicated post-crash FS states across subsets of unsynced ops.
+
+        For ``k <= max_exhaustive_bits`` unsynced decision bits, enumerates ALL
+        ``2**k`` subsets exhaustively. For larger ``k``, explores extremal cuts
+        (all-dropped, all-retained, every prefix cut, single-bit drops, and
+        single-bit retains) so exploration remains bounded and fast.
+        """
+        # Identify decision slots: (op_index, slot_kind) where slot_kind in {"op", "src", "dst"}.
+        slots: list[tuple[int, str]] = []
+        for idx, op in enumerate(self._ops):
+            if isinstance(op, RenameCrossDirOp):
+                if not op.src_durable:
+                    slots.append((idx, "src"))
+                if not op.dst_durable:
+                    slots.append((idx, "dst"))
+            elif not op.is_fully_durable():
+                slots.append((idx, "op"))
+
+        k = len(slots)
+        if k == 0:
+            return [self.crash_drop_all_unsynced()]
+
+        if k <= max_exhaustive_bits:
+            masks = range(1 << k)
+        else:
+            mask_set: set[int] = {0, (1 << k) - 1}
+            for i in range(k):
+                mask_set.add(1 << i)
+                mask_set.add(((1 << k) - 1) ^ (1 << i))
+                mask_set.add((1 << (i + 1)) - 1)
+                mask_set.add(((1 << k) - 1) ^ ((1 << (i + 1)) - 1))
+            masks = sorted(mask_set)
+
+        seen: set[tuple[Any, ...]] = set()
+        variants: list[CrashableFS] = []
+        for mask in masks:
+            chosen: set[tuple[int, str]] = {
+                slots[bit] for bit in range(k) if (mask >> bit) & 1
+            }
+            state = self._base.copy()
+            for idx, op in enumerate(self._ops):
+                if isinstance(op, RenameCrossDirOp):
+                    apply_src = op.src_durable or ((idx, "src") in chosen)
+                    apply_dst = op.dst_durable or ((idx, "dst") in chosen)
+                    if apply_src or apply_dst:
+                        _apply_op(state, op, apply_src=apply_src, apply_dst=apply_dst)
+                elif op.is_fully_durable() or ((idx, "op") in chosen):
+                    _apply_op(state, op)
+            state.prune_unreachable()
+            key = state.canonical_key()
+            if key not in seen:
+                seen.add(key)
+                variants.append(
+                    CrashableFS._from_crashed_state(state, local_locks=self.local_locks)
+                )
+        return variants
+
+
+# ---------------------------------------------------------------------------
+# Shared Helpers (Generations, Checksums, Simulated SQLite State)
+# ---------------------------------------------------------------------------
+
+
+def gen_str(version: int) -> str:
+    return f"{version:012d}"
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def encode_db(db: dict[str, Any]) -> bytes:
+    return json.dumps(db, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def decode_db(raw: bytes) -> dict[str, Any]:
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise CorruptStoreError(f"Corrupt database bytes: {exc}") from exc
+    if not isinstance(obj, dict) or obj.get("app_id") != APP_ID:
+        raise CorruptStoreError("Invalid SQLite application_id or structure")
+    if not obj.get("quick_check_ok", True):
+        raise CorruptStoreError("PRAGMA quick_check failed")
+    return obj
+
+
+def make_db_payload(
+    *,
+    store_id: str,
+    engine: str,
+    blobs_mode: str,
+    schema_version: int = 0,
+    counter: int = 0,
+    applied_events: list[str] | None = None,
+    inbox_applied: list[str] | None = None,
+    blob_refs_valid: bool = True,
+    blob_pointers: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "app_id": APP_ID,
+        "quick_check_ok": True,
+        "user_version": schema_version,
+        "fsqlite_meta": {
+            "format": FORMAT_VERSION,
+            "store_id": store_id,
+            "engine": engine,
+            "blobs_mode": blobs_mode,
+        },
+        "counter": counter,
+        "applied_events": list(applied_events or []),
+        "fsqlite_inbox_applied": sorted(set(inbox_applied or [])),
+        "fsqlite_blob_refs": (
+            {"registry_version": 1, "columns": [["docs", "blob_sha256"]]}
+            if blobs_mode == "cas" and blob_refs_valid
+            else (None if blobs_mode != "cas" else {"registry_version": 99, "columns": []})
+        ),
+        "blob_pointers": list(blob_pointers or []),
+    }
+
+
+def resolve_head(fs: CrashableFS, store_dir: str = "/store") -> tuple[int, dict[str, Any] | None]:
+    """Resolve committed head generation H per format-spec.md (including forward probing)."""
+    commits_dir = f"{store_dir}/commits"
+    if not fs.is_dir(commits_dir):
+        return 0, None
+    head = 0
+    for name in fs.listdir(commits_dir):
+        m = COMMIT_RE.match(name)
+        if m:
+            head = max(head, int(m.group(1)))
+    if head == 0 and fs.is_file(f"{commits_dir}/{gen_str(1)}.json"):
+        head = 1
+    while head >= 1 and fs.is_file(f"{commits_dir}/{gen_str(head + 1)}.json"):
+        head += 1
+    if head == 0:
+        return 0, None
+    manifest = fs.read_json(f"{commits_dir}/{gen_str(head)}.json")
+    return head, manifest
+
+
+def verify_snapshot_entry(
+    fs: CrashableFS,
+    store_dir: str,
+    version: int,
+    expected_store_id: str | None = None,
+    expected_blobs_mode: str | None = None,
+    expected_schema_version: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Strictly verify commits/<version>.json and its referenced snapshot payload."""
+    manifest_path = f"{store_dir}/commits/{gen_str(version)}.json"
+    if not fs.is_file(manifest_path):
+        raise CorruptStoreError(f"Missing commit manifest {manifest_path}")
+    manifest = fs.read_json(manifest_path)
+    if manifest.get("version") != version:
+        raise CorruptStoreError("Manifest version mismatch")
+    snap_name = manifest.get("snapshot")
+    if not isinstance(snap_name, str) or not SNAP_RE.match(snap_name):
+        raise CorruptStoreError("Invalid snapshot filename in manifest")
+    if expected_store_id is not None and manifest.get("store_id") != expected_store_id:
+        raise CorruptStoreError("Manifest store_id mismatch")
+    snap_path = f"{store_dir}/snapshots/{snap_name}"
+    if not fs.is_file(snap_path):
+        raise CorruptStoreError(f"Missing snapshot payload {snap_path}")
+    raw = fs.read_file(snap_path)
+    if len(raw) != manifest.get("bytes") or sha256_hex(raw) != manifest.get("sha256"):
+        raise CorruptStoreError(f"Snapshot checksum/size mismatch for {snap_path}")
+    db = decode_db(raw)
+    meta = db.get("fsqlite_meta", {})
+    if meta.get("format") != FORMAT_VERSION or meta.get("engine") != "snapshot":
+        raise CorruptStoreError("Invalid fsqlite_meta in snapshot")
+    if meta.get("store_id") != manifest.get("store_id"):
+        raise CorruptStoreError("Snapshot fsqlite_meta.store_id mismatch")
+    if expected_blobs_mode is not None and meta.get("blobs_mode") != expected_blobs_mode:
+        raise CorruptStoreError("Snapshot blobs_mode mismatch")
+    if db.get("user_version") != manifest.get("schema_version"):
+        raise CorruptStoreError("Snapshot user_version != manifest.schema_version")
+    if expected_schema_version is not None and db.get("user_version") != expected_schema_version:
+        raise CorruptStoreError("Snapshot schema_version mismatch")
+    return manifest, db
+
+
+# ---------------------------------------------------------------------------
+# Model 4 — Advisory DirLock (A4, B3, C10, D5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProcessIdentity:
+    host: str
+    boot_id: str | None
+    pid_namespace: str | None
+    pid: int
+    pid_start: int | None
+    pid_start_unit: str | None = "linux_jiffies"
+
+
+class ProcessTable:
+    """Tracks live processes across hosts/boots/namespaces for DirLock stale proof."""
+
+    def __init__(self) -> None:
+        # key: (host, boot_id, pid_namespace) -> {pid: (pid_start, pid_start_unit, eperm)}
+        self._alive: dict[tuple[str, str | None, str | None], dict[int, tuple[int | None, str | None, bool]]] = {}
+
+    def register(self, proc: ProcessIdentity, *, eperm: bool = False) -> None:
+        bucket = self._alive.setdefault((proc.host, proc.boot_id, proc.pid_namespace), {})
+        bucket[proc.pid] = (proc.pid_start, proc.pid_start_unit, eperm)
+
+    def kill(self, proc: ProcessIdentity) -> None:
+        bucket = self._alive.get((proc.host, proc.boot_id, proc.pid_namespace))
+        if bucket is not None:
+            bucket.pop(proc.pid, None)
+
+    def probe(
+        self, local: ProcessIdentity, pid: int
+    ) -> tuple[bool, int | None, str | None]:
+        """Return (is_alive, observed_pid_start, observed_unit) on local's host/boot/ns."""
+        bucket = self._alive.get((local.host, local.boot_id, local.pid_namespace), {})
+        entry = bucket.get(pid)
+        if entry is None:
+            return False, None, None
+        return True, entry[0], entry[1]
+
+
+@dataclass(frozen=True)
+class DirLockFaultMode:
+    """Negative-test bug flags to demonstrate invariant violations when guards are omitted."""
+
+    path_based_rename_reclaim: bool = False
+    skip_post_rename_sync_reconcile: bool = False
+    trust_boot_id_on_shared_mount: bool = False
+    skip_tmp_dir_sync: bool = False
+
+
+def is_lock_owner_stale(
+    fs: CrashableFS,
+    procs: ProcessTable,
+    local: ProcessIdentity,
+    owner: dict[str, Any],
+    owner_path: str,
+    *,
+    bug_mode: DirLockFaultMode | None = None,
+) -> bool:
+    """Evaluate normative DirLock stale rules (format-spec.md)."""
+    mode = bug_mode or DirLockFaultMode()
+    o_host = owner.get("host")
+    o_boot = owner.get("boot_id")
+    o_ns = owner.get("pid_namespace")
+    o_pid = owner.get("pid")
+    o_start = owner.get("pid_start")
+    o_unit = owner.get("pid_start_unit")
+    o_ttl = owner.get("ttl_ms")
+
+    if o_host == local.host:
+        # Reboot proof: valid ONLY when local_locks == True!
+        if o_boot is not None and local.boot_id is not None and o_boot != local.boot_id:
+            if fs.local_locks or mode.trust_boot_id_on_shared_mount:
+                return True
+            # On local_locks == False, different boot_id is inconclusive (shared hostname).
+        elif (
+            o_boot is not None
+            and local.boot_id is not None
+            and o_boot == local.boot_id
+            and (
+                (o_ns is None and local.pid_namespace is None)
+                or (o_ns is not None and local.pid_namespace is not None and o_ns == local.pid_namespace)
+            )
+            and isinstance(o_pid, int)
+        ):
+            alive, obs_start, obs_unit = procs.probe(local, o_pid)
+            if not alive:
+                return True
+            if (
+                o_start is not None
+                and obs_start is not None
+                and o_unit is not None
+                and o_unit == obs_unit
+                and o_start != obs_start
+            ):
+                return True
+            return False
+
+    # Cross-host or inconclusive same-host -> strict fs_now_ms TTL expiry.
+    mtime_ms = fs.stat_mtime_ms(owner_path)
+    return (fs.fs_now_ms() - mtime_ms) > int(o_ttl)
+
+
+class DirLockSession:
+    """Steppable state machine for Advisory DirLock acquire / reclaim / release."""
+
+    def __init__(
+        self,
+        fs: CrashableFS,
+        procs: ProcessTable,
+        identity: ProcessIdentity,
+        token: str,
+        *,
+        store_dir: str = "/store",
+        lock_name: str = "gc",
+        ttl_ms: int = 60_000,
+        max_attempts: int = 4,
+        bug_mode: DirLockFaultMode | None = None,
+    ) -> None:
+        self.fs = fs
+        self.procs = procs
+        self.identity = identity
+        self.token = token
+        self.store_dir = store_dir
+        self.lock_name = lock_name
+        self.ttl_ms = ttl_ms
+        self.max_attempts = max_attempts
+        self.bug_mode = bug_mode or DirLockFaultMode()
+
+        self.locks_dir = f"{store_dir}/locks"
+        self.tmp_dir = f"{self.locks_dir}/.tmp-{token}"
+        self.tmp_owner = f"{self.tmp_dir}/owner-{token}.json"
+        self.lock_dir = f"{self.locks_dir}/{lock_name}.lock"
+        self.lock_owner = f"{self.lock_dir}/owner-{token}.json"
+
+        self.next_step_name: str = "stage"
+        self.held: bool = False
+        self.outcome: Outcome | None = None
+        self._attempts = 0
+        self._observed_stale_token: str | None = None
+
+    @property
+    def done(self) -> bool:
+        return self.outcome is not None
+
+    def _cleanup_tmp(self) -> None:
+        try:
+            self.fs.unlink(self.tmp_owner, actor=self.token)
+        except FSError:
+            pass
+        try:
+            self.fs.rmdir(self.tmp_dir, actor=self.token)
+        except FSError:
+            pass
+
+    def _reconcile_own_lock(self) -> None:
+        """Token-scoped reconciliation after post-rename sync_dir or ambiguous rename error."""
+        try:
+            self.fs.unlink(self.lock_owner, actor=self.token)
+        except FSError:
+            pass
+        try:
+            self.fs.rmdir(self.lock_dir, actor=self.token)
+        except FSError:
+            pass
+        self._cleanup_tmp()
+
+    def step(self) -> bool:
+        if self.done:
+            return False
+
+        if self.next_step_name == "stage":
+            self.fs.ensure_dir(self.store_dir, actor=self.token)
+            self.fs.ensure_dir(self.locks_dir, actor=self.token)
+            self.fs.mkdir(self.tmp_dir, actor=self.token)
+            owner_doc = {
+                "host": self.identity.host,
+                "boot_id": self.identity.boot_id,
+                "pid_namespace": self.identity.pid_namespace,
+                "pid": self.identity.pid,
+                "pid_start": self.identity.pid_start,
+                "pid_start_unit": self.identity.pid_start_unit,
+                "token": self.token,
+                "created_at": "2026-12-20T00:00:00.000Z",
+                "heartbeat_at": "2026-12-20T00:00:00.000Z",
+                "ttl_ms": self.ttl_ms,
+            }
+            self.fs.write_json(self.tmp_owner, owner_doc, excl=True, actor=self.token)
+            self.fs.sync_file(self.tmp_owner, actor=self.token)
+            if not self.bug_mode.skip_tmp_dir_sync:
+                self.fs.sync_dir(self.tmp_dir, actor=self.token)
+            self.next_step_name = "publish_rename"
+            return True
+
+        if self.next_step_name == "publish_rename":
+            self._attempts += 1
+            try:
+                self.fs.rename(self.tmp_dir, self.lock_dir, actor=self.token)
+                self.next_step_name = "sync_locks_dir"
+                return True
+            except FSError as err:
+                if err.code in ("ENOTEMPTY", "EEXIST"):
+                    self.next_step_name = "inspect_stale"
+                    return True
+                self._cleanup_tmp()
+                self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                return False
+            except IoError as err:
+                if not self.bug_mode.skip_post_rename_sync_reconcile:
+                    self._reconcile_own_lock()
+                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                return False
+
+        if self.next_step_name == "sync_locks_dir":
+            try:
+                self.fs.sync_dir(self.locks_dir, actor=self.token)
+            except IoError as err:
+                if not self.bug_mode.skip_post_rename_sync_reconcile:
+                    self._reconcile_own_lock()
+                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                return False
+            self.held = True
+            self._finish(Ack(value=self.token))
+            return False
+
+        if self.next_step_name == "inspect_stale":
+            self._observed_stale_token = None
+            try:
+                entries = self.fs.listdir(self.lock_dir)
+            except FSError:
+                # Lock disappeared between rename and inspect; retry rename.
+                self.next_step_name = "publish_rename"
+                return True
+            owner_files = [e for e in entries if OWNER_RE.match(e)]
+            if not owner_files:
+                # Empty leftover directory; retry rename (POSIX rename replaces empty dir).
+                self.next_step_name = "publish_rename"
+                return True
+            fname = owner_files[0]
+            m = OWNER_RE.match(fname)
+            assert m is not None
+            stale_tok = m.group(1)
+            owner_path = f"{self.lock_dir}/{fname}"
+            try:
+                owner_doc = self.fs.read_json(owner_path)
+                stale = is_lock_owner_stale(
+                    self.fs,
+                    self.procs,
+                    self.identity,
+                    owner_doc,
+                    owner_path,
+                    bug_mode=self.bug_mode,
+                )
+            except FSError:
+                self.next_step_name = "publish_rename"
+                return True
+            if stale:
+                self._observed_stale_token = stale_tok
+                self.next_step_name = "reclaim"
+                return True
+            if self._attempts >= self.max_attempts:
+                self._cleanup_tmp()
+                self._finish(ErrorOutcome("LOCK_TIMEOUT", "LockTimeoutError", "Lock held by active owner"))
+                return False
+            self.next_step_name = "publish_rename"
+            return True
+
+        if self.next_step_name == "reclaim":
+            stale_tok = self._observed_stale_token
+            assert stale_tok is not None
+            if self.bug_mode.path_based_rename_reclaim:
+                # BUGGY: path-based rename steals/breaks whoever currently owns lock_dir!
+                trash_dir = f"{self.locks_dir}/.reclaimed-{self.token}-{self._attempts}"
+                try:
+                    self.fs.rename(self.lock_dir, trash_dir, actor=self.token)
+                except FSError:
+                    pass
+                self.next_step_name = "publish_rename"
+                return True
+            # Hardened token-scoped compare-and-reclaim:
+            try:
+                self.fs.unlink(f"{self.lock_dir}/owner-{stale_tok}.json", actor=self.token)
+            except FSError:
+                pass
+            try:
+                self.fs.rmdir(self.lock_dir, actor=self.token)
+            except FSError:
+                pass
+            self.next_step_name = "publish_rename"
+            return True
+
+        raise AssertionError(f"Unknown DirLock step: {self.next_step_name}")
+
+    def heartbeat(self) -> bool:
+        try:
+            self.fs.touch(self.lock_owner, actor=self.token)
+            return True
+        except FSError:
+            return False
+
+    def release(self) -> None:
+        try:
+            self.fs.unlink(self.lock_owner, actor=self.token)
+        except FSError:
+            pass
+        try:
+            self.fs.rmdir(self.lock_dir, actor=self.token)
+        except FSError:
+            pass
+        if self.fs.is_dir(self.locks_dir):
+            self.fs.sync_dir(self.locks_dir, actor=self.token)
+        self.held = False
+
+    def run(self) -> Outcome:
+        while not self.done:
+            self.step()
+        assert self.outcome is not None
+        return self.outcome
+
+    def _finish(self, outcome: Outcome) -> None:
+        self.outcome = outcome
+        self.next_step_name = "done"
+        self.fs.record_ack(self.token, "DirLock", outcome)
+
+
+def current_lock_owner_token(
+    fs: CrashableFS, store_dir: str = "/store", lock_name: str = "gc"
+) -> str | None:
+    lock_dir = f"{store_dir}/locks/{lock_name}.lock"
+    if not fs.is_dir(lock_dir):
+        return None
+    for name in fs.listdir(lock_dir):
+        m = OWNER_RE.match(name)
+        if m:
+            return m.group(1)
+    return None
+
+
+def assert_dirlock_invariants(
+    fs: CrashableFS,
+    store_dir: str = "/store",
+    lock_name: str = "gc",
+    *,
+    require_non_empty_if_present: bool = True,
+) -> None:
+    lock_dir = f"{store_dir}/locks/{lock_name}.lock"
+    if fs.is_dir(lock_dir):
+        entries = fs.listdir(lock_dir)
+        owners = [e for e in entries if OWNER_RE.match(e)]
+        if require_non_empty_if_present and not owners:
+            raise AssertionError(f"DirLock invariant violated: {lock_dir} is empty")
+        if len(owners) > 1:
+            raise AssertionError(f"DirLock invariant violated: multiple owners in {lock_dir}: {owners}")
+        if owners:
+            doc = fs.read_json(f"{lock_dir}/{owners[0]}")
+            m = OWNER_RE.match(owners[0])
+            assert m is not None
+            if doc.get("token") != m.group(1):
+                raise AssertionError("Owner token filename mismatch")
+
+
+# ---------------------------------------------------------------------------
+# Model 1 — init() + init.intent.json + Gen-1 CAS (A11, B2, C4, D1, D2)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StoreOptions:
+    engine: Literal["wal", "snapshot"] = "snapshot"
+    durability: Literal["authoritative", "cache"] = "authoritative"
+    blobs_mode: Literal["none", "cache", "cas", "projection"] = "none"
+    schema_version: int | None = 1
+    app_id: int = APP_ID
+
+    def conflicts_with_descriptor(self, desc: dict[str, Any]) -> bool:
+        return (
+            desc.get("engine") != self.engine
+            or desc.get("durability") != self.durability
+            or desc.get("blobs_mode") != self.blobs_mode
+            or desc.get("app_id") != self.app_id
+        )
+
+    def conflicts_with_intent(self, intent: dict[str, Any]) -> bool:
+        return (
+            self.conflicts_with_descriptor(intent)
+            or intent.get("schema_version") != self.schema_version
+        )
+
+
+@dataclass(frozen=True)
+class InitFaultMode:
+    """Negative-test bug flags for Model 1."""
+
+    omit_init_intent: bool = False
+    skip_adoption_sync_barriers: bool = False
+    unlink_gen1_snapshot_on_eexist_blindly: bool = False
+    unlink_intent_before_descriptor_sync: bool = False
+
+
+class InitSession:
+    """Steppable state machine for strict init() and idempotent open_or_create()."""
+
+    def __init__(
+        self,
+        fs: CrashableFS,
+        procs: ProcessTable,
+        identity: ProcessIdentity,
+        actor_id: str,
+        options: StoreOptions,
+        *,
+        mode: Literal["init", "open_or_create"] = "open_or_create",
+        store_dir: str = "/store",
+        generated_store_id: str | None = None,
+        generated_attempt_id: str | None = None,
+        bug_mode: InitFaultMode | None = None,
+    ) -> None:
+        self.fs = fs
+        self.procs = procs
+        self.identity = identity
+        self.actor_id = actor_id
+        self.options = options
+        self.mode = mode
+        self.store_dir = store_dir
+        self.generated_store_id = generated_store_id or f"store-{actor_id}"
+        self.generated_attempt_id = generated_attempt_id or f"att-{actor_id}"
+        self.bug_mode = bug_mode or InitFaultMode()
+
+        self.next_step_name = "pre_check"
+        self.outcome: Outcome | None = None
+        self._lock: DirLockSession | None = None
+        self._intent: dict[str, Any] | None = None
+        self._gen1_snap: str | None = None
+        self._gen1_tmp_manifest: str | None = None
+
+    @property
+    def done(self) -> bool:
+        return self.outcome is not None
+
+    def _release_lock(self) -> None:
+        if self._lock is not None and self._lock.held:
+            self._lock.release()
+        self._lock = None
+
+    def _finish(self, outcome: Outcome) -> None:
+        self.outcome = outcome
+        self.next_step_name = "done"
+        self.fs.record_ack(self.actor_id, f"Init({self.mode})", outcome)
+
+    def _adopt_existing_store(self) -> Outcome:
+        desc_path = f"{self.store_dir}/fsqlite.json"
+        if self.mode == "init":
+            return ErrorOutcome(
+                "STORE_ALREADY_EXISTS",
+                "StoreAlreadyExistsError",
+                "Store already exists",
+            )
+        try:
+            desc = self.fs.read_json(desc_path)
+        except CorruptStoreError as err:
+            return ErrorOutcome(err.code, "CorruptStoreError", str(err))
+        except IoError as err:
+            return ErrorOutcome(err.code, "IoError", str(err))
+        if desc.get("format") != FORMAT_VERSION:
+            return ErrorOutcome("UNSUPPORTED_FORMAT", "UnsupportedFormatError", "Unsupported format")
+        if self.options.conflicts_with_descriptor(desc):
+            return ErrorOutcome(
+                "STORE_CONFIG_CONFLICT",
+                "StoreConfigConflictError",
+                "Requested options conflict with fsqlite.json",
+            )
+        try:
+            if desc["engine"] == "wal":
+                data_path = f"{self.store_dir}/data.sqlite"
+                if not self.fs.is_file(data_path):
+                    raise CorruptStoreError("Missing data.sqlite")
+                db = decode_db(self.fs.read_file(data_path))
+                if db["fsqlite_meta"]["store_id"] != desc["store_id"]:
+                    raise CorruptStoreError("data.sqlite store_id mismatch")
+                if not self.bug_mode.skip_adoption_sync_barriers:
+                    self.fs.sync_file(data_path, actor=self.actor_id)
+                    self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+            else:
+                head, _ = resolve_head(self.fs, self.store_dir)
+                if head < 1:
+                    raise CorruptStoreError("Missing committed generation")
+                manifest, _ = verify_snapshot_entry(
+                    self.fs,
+                    self.store_dir,
+                    head,
+                    expected_store_id=desc["store_id"],
+                    expected_blobs_mode=desc["blobs_mode"],
+                )
+                if not self.bug_mode.skip_adoption_sync_barriers:
+                    self.fs.sync_file(
+                        f"{self.store_dir}/snapshots/{manifest['snapshot']}",
+                        actor=self.actor_id,
+                    )
+                    self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
+                    self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.actor_id)
+                    self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+        except CorruptStoreError as err:
+            return ErrorOutcome(err.code, "CorruptStoreError", str(err))
+        except IoError as err:
+            return ErrorOutcome(err.code, "IoError", str(err))
+        return Ack(version=1, value={"store_id": desc["store_id"], "adopted": True})
+
+    def _has_orphaned_baseline(self) -> bool:
+        if self.fs.is_file(f"{self.store_dir}/data.sqlite"):
+            return True
+        if self.fs.is_file(f"{self.store_dir}/commits/{gen_str(1)}.json"):
+            return True
+        if self.fs.is_dir(f"{self.store_dir}/commits") and self.fs.listdir(f"{self.store_dir}/commits"):
+            return True
+        if self.fs.is_dir(f"{self.store_dir}/snapshots") and self.fs.listdir(f"{self.store_dir}/snapshots"):
+            return True
+        return False
+
+    def step(self) -> bool:
+        if self.done:
+            return False
+
+        desc_path = f"{self.store_dir}/fsqlite.json"
+        intent_path = f"{self.store_dir}/init.intent.json"
+
+        if self.next_step_name == "pre_check":
+            if self.fs.is_file(desc_path):
+                self._finish(self._adopt_existing_store())
+                return False
+            self.next_step_name = "acquire_lock"
+            return True
+
+        if self.next_step_name == "acquire_lock":
+            if self._lock is None:
+                self.fs.ensure_dir(self.store_dir, actor=self.actor_id)
+                self.fs.ensure_dir(f"{self.store_dir}/locks", actor=self.actor_id)
+                self._lock = DirLockSession(
+                    self.fs,
+                    self.procs,
+                    self.identity,
+                    token=f"init-{self.actor_id}",
+                    store_dir=self.store_dir,
+                    lock_name="init",
+                    max_attempts=6,
+                )
+            if not self._lock.done:
+                self._lock.step()
+                if not self._lock.done:
+                    return True
+            if isinstance(self._lock.outcome, Ack):
+                self.next_step_name = "post_lock_intent"
+                return True
+            # Lock failed/timed out; re-check fsqlite.json per Step 3.
+            if self.fs.is_file(desc_path):
+                self._finish(self._adopt_existing_store())
+                return False
+            assert self._lock.outcome is not None
+            self._finish(self._lock.outcome)
+            return False
+
+        if self.next_step_name == "post_lock_intent":
+            if self.fs.is_file(desc_path):
+                self._release_lock()
+                self._finish(self._adopt_existing_store())
+                return False
+            if self.fs.is_file(intent_path):
+                if self.mode == "init":
+                    self._release_lock()
+                    self._finish(
+                        ErrorOutcome(
+                            "STORE_ALREADY_EXISTS",
+                            "StoreAlreadyExistsError",
+                            "Initialization already in progress",
+                        )
+                    )
+                    return False
+                try:
+                    intent = self.fs.read_json(intent_path)
+                except (CorruptStoreError, IoError) as err:
+                    self._release_lock()
+                    self._finish(ErrorOutcome(err.code, type(err).__name__, str(err)))
+                    return False
+                if self.options.conflicts_with_intent(intent):
+                    self._release_lock()
+                    self._finish(
+                        ErrorOutcome(
+                            "STORE_CONFIG_CONFLICT",
+                            "StoreConfigConflictError",
+                            "Requested options conflict with init.intent.json",
+                        )
+                    )
+                    return False
+                self._intent = intent
+                self.next_step_name = "prepare_baseline"
+                return True
+
+            # No init.intent.json present.
+            if not self.bug_mode.omit_init_intent and self._has_orphaned_baseline():
+                self._release_lock()
+                if self.mode == "init":
+                    self._finish(
+                        ErrorOutcome(
+                            "STORE_ALREADY_EXISTS",
+                            "StoreAlreadyExistsError",
+                            "Orphaned baseline exists",
+                        )
+                    )
+                else:
+                    self._finish(
+                        ErrorOutcome(
+                            "CORRUPT_STORE",
+                            "CorruptStoreError",
+                            "Orphaned baseline without init.intent.json",
+                        )
+                    )
+                return False
+
+            intent = {
+                "format": FORMAT_VERSION,
+                "store_id": self.generated_store_id,
+                "engine": self.options.engine,
+                "durability": self.options.durability,
+                "blobs_mode": self.options.blobs_mode,
+                "app_id": self.options.app_id,
+                "schema_version": self.options.schema_version,
+                "attempt_id": self.generated_attempt_id,
+                "created_at": "2026-12-20T00:00:00.000Z",
+            }
+            if not self.bug_mode.omit_init_intent:
+                tmp = f"{self.store_dir}/init.intent.json.tmp.{self.actor_id}"
+                self.fs.write_json(tmp, intent, excl=True, actor=self.actor_id)
+                self.fs.sync_file(tmp, actor=self.actor_id)
+                try:
+                    self.fs.link(tmp, intent_path, actor=self.actor_id)
+                except FSError as err:
+                    if err.code == "EEXIST":
+                        try:
+                            self.fs.unlink(tmp, actor=self.actor_id)
+                        except FSError:
+                            pass
+                        # Re-run existing-intent branch on next step.
+                        return True
+                    self._release_lock()
+                    self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                    return False
+                self.fs.unlink(tmp, actor=self.actor_id)
+                self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+            self._intent = intent
+            self.next_step_name = "prepare_baseline"
+            return True
+
+        if self.next_step_name == "prepare_baseline":
+            assert self._intent is not None
+            intent = self._intent
+            if intent["blobs_mode"] in ("cas", "cache"):
+                self.fs.ensure_dir(f"{self.store_dir}/blobs", actor=self.actor_id)
+                self.fs.ensure_dir(f"{self.store_dir}/blobs/.trash", actor=self.actor_id)
+                sub = "cas" if intent["blobs_mode"] == "cas" else "cache"
+                self.fs.ensure_dir(f"{self.store_dir}/blobs/{sub}", actor=self.actor_id)
+
+            if intent["engine"] == "wal":
+                data_path = f"{self.store_dir}/data.sqlite"
+                if self.fs.is_file(data_path):
+                    try:
+                        db = decode_db(self.fs.read_file(data_path))
+                        meta = db["fsqlite_meta"]
+                        if (
+                            meta["store_id"] != intent["store_id"]
+                            or meta["engine"] != "wal"
+                            or meta["blobs_mode"] != intent["blobs_mode"]
+                        ):
+                            raise CorruptStoreError("Existing data.sqlite mismatches intent")
+                        self.fs.sync_file(data_path, actor=self.actor_id)
+                        self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+                    except (CorruptStoreError, IoError) as err:
+                        self._release_lock()
+                        self._finish(ErrorOutcome(err.code, type(err).__name__, str(err)))
+                        return False
+                else:
+                    tmp_db = f"{self.store_dir}/data.sqlite.tmp.{self.actor_id}"
+                    payload = encode_db(
+                        make_db_payload(
+                            store_id=intent["store_id"],
+                            engine="wal",
+                            blobs_mode=intent["blobs_mode"],
+                            schema_version=intent["schema_version"] or 0,
+                        )
+                    )
+                    self.fs.write_file(tmp_db, payload, excl=True, actor=self.actor_id)
+                    self.fs.sync_file(tmp_db, actor=self.actor_id)
+                    try:
+                        self.fs.link(tmp_db, data_path, actor=self.actor_id)
+                    except FSError as err:
+                        try:
+                            self.fs.unlink(tmp_db, actor=self.actor_id)
+                        except FSError:
+                            pass
+                        if err.code == "EEXIST":
+                            if self.fs.is_file(desc_path):
+                                self._release_lock()
+                                self._finish(self._adopt_existing_store())
+                                return False
+                            if self.mode == "init":
+                                self._release_lock()
+                                self._finish(
+                                    ErrorOutcome(
+                                        "STORE_ALREADY_EXISTS",
+                                        "StoreAlreadyExistsError",
+                                        "data.sqlite already exists",
+                                    )
+                                )
+                                return False
+                            self.fs.sync_file(data_path, actor=self.actor_id)
+                            self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+                        else:
+                            self._release_lock()
+                            self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                            return False
+                    else:
+                        self.fs.unlink(tmp_db, actor=self.actor_id)
+                        self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+                self.next_step_name = "publish_descriptor"
+                return True
+
+            # engine == "snapshot"
+            self.fs.ensure_dir(f"{self.store_dir}/commits", actor=self.actor_id)
+            self.fs.ensure_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
+            gen1_manifest = f"{self.store_dir}/commits/{gen_str(1)}.json"
+            if self.fs.is_file(gen1_manifest):
+                # Branch A: adopt existing gen-1 baseline with mandatory sync barriers.
+                try:
+                    manifest, _ = verify_snapshot_entry(
+                        self.fs,
+                        self.store_dir,
+                        1,
+                        expected_store_id=intent["store_id"],
+                        expected_blobs_mode=intent["blobs_mode"],
+                        expected_schema_version=intent["schema_version"],
+                    )
+                    if manifest.get("parent_snapshot") is not None:
+                        raise CorruptStoreError("Gen-1 parent_snapshot must be null")
+                    self.fs.sync_file(
+                        f"{self.store_dir}/snapshots/{manifest['snapshot']}",
+                        actor=self.actor_id,
+                    )
+                    self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
+                    self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.actor_id)
+                except (CorruptStoreError, IoError) as err:
+                    self._release_lock()
+                    self._finish(ErrorOutcome(err.code, type(err).__name__, str(err)))
+                    return False
+                self.next_step_name = "publish_descriptor"
+                return True
+
+            # Branch B: stage fresh gen-1 snapshot + manifest.
+            snap_name = f"{gen_str(1)}-{self.generated_attempt_id}.sqlite"
+            tmp_snap = f"{self.store_dir}/snapshots/.tmp-{self.generated_attempt_id}.sqlite"
+            final_snap = f"{self.store_dir}/snapshots/{snap_name}"
+            payload = encode_db(
+                make_db_payload(
+                    store_id=intent["store_id"],
+                    engine="snapshot",
+                    blobs_mode=intent["blobs_mode"],
+                    schema_version=intent["schema_version"] or 0,
+                )
+            )
+            self.fs.write_file(tmp_snap, payload, excl=True, actor=self.actor_id)
+            self.fs.sync_file(tmp_snap, actor=self.actor_id)
+            self.fs.rename(tmp_snap, final_snap, actor=self.actor_id)
+            self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
+
+            manifest_doc = {
+                "version": 1,
+                "attempt_id": self.generated_attempt_id,
+                "snapshot": snap_name,
+                "parent_snapshot": None,
+                "store_id": intent["store_id"],
+                "schema_version": intent["schema_version"] or 0,
+                "sha256": sha256_hex(payload),
+                "bytes": len(payload),
+                "created_at": "2026-12-20T00:00:00.000Z",
+                "writer_id": self.actor_id,
+            }
+            tmp_manifest = f"{self.store_dir}/commits/.tmp-{self.generated_attempt_id}.json"
+            self.fs.write_json(tmp_manifest, manifest_doc, excl=True, actor=self.actor_id)
+            self.fs.sync_file(tmp_manifest, actor=self.actor_id)
+
+            self._gen1_snap = snap_name
+            self._gen1_tmp_manifest = tmp_manifest
+            self.next_step_name = "link_gen1"
+            return True
+
+        if self.next_step_name == "link_gen1":
+            assert self._intent is not None
+            assert self._gen1_snap is not None
+            assert self._gen1_tmp_manifest is not None
+            gen1_manifest = f"{self.store_dir}/commits/{gen_str(1)}.json"
+            try:
+                self.fs.link(self._gen1_tmp_manifest, gen1_manifest, actor=self.actor_id)
+            except FSError as err:
+                if err.code == "EEXIST":
+                    return self._reconcile_gen1_conflict(gen1_manifest)
+                self._release_lock()
+                self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                return False
+            except IoError as err:
+                if err.errno in ("ETIMEDOUT", "EIO", "ESTALE"):
+                    return self._reconcile_gen1_conflict(gen1_manifest)
+                self._release_lock()
+                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                return False
+            self.next_step_name = "sync_gen1_commits"
+            return True
+
+        if self.next_step_name == "sync_gen1_commits":
+            assert self._gen1_tmp_manifest is not None
+            try:
+                self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.actor_id)
+            except IoError as err:
+                # Preserve ALL files and raise CommitOutcomeUnknownError.
+                self._release_lock()
+                self._finish(
+                    OutcomeUnknown(
+                        attempt_id=self.generated_attempt_id,
+                        version=1,
+                        reason=str(err),
+                    )
+                )
+                return False
+            try:
+                self.fs.unlink(self._gen1_tmp_manifest, actor=self.actor_id)
+            except FSError:
+                pass
+            self.next_step_name = "publish_descriptor"
+            return True
+
+        if self.next_step_name == "publish_descriptor":
+            assert self._intent is not None
+            intent = self._intent
+            desc = {
+                "format": FORMAT_VERSION,
+                "store_id": intent["store_id"],
+                "engine": intent["engine"],
+                "durability": intent["durability"],
+                "blobs_mode": intent["blobs_mode"],
+                "app_id": intent["app_id"],
+                "created_at": intent["created_at"],
+            }
+            tmp_desc = f"{self.store_dir}/fsqlite.json.tmp.{self.actor_id}"
+            self.fs.write_json(tmp_desc, desc, excl=True, actor=self.actor_id)
+            self.fs.sync_file(tmp_desc, actor=self.actor_id)
+            try:
+                self.fs.link(tmp_desc, desc_path, actor=self.actor_id)
+            except FSError as err:
+                try:
+                    self.fs.unlink(tmp_desc, actor=self.actor_id)
+                except FSError:
+                    pass
+                if err.code == "EEXIST":
+                    try:
+                        self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+                        existing_desc = self.fs.read_json(desc_path)
+                        if existing_desc.get("format") == FORMAT_VERSION and self.fs.is_file(intent_path):
+                            self.fs.unlink(intent_path, actor=self.actor_id)
+                            self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+                    except (CorruptStoreError, IoError):
+                        pass
+                    self._release_lock()
+                    self._finish(self._adopt_existing_store())
+                    return False
+                self._release_lock()
+                self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                return False
+            except IoError as err:
+                try:
+                    self.fs.unlink(tmp_desc, actor=self.actor_id)
+                except FSError:
+                    pass
+                self._release_lock()
+                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                return False
+            self.fs.unlink(tmp_desc, actor=self.actor_id)
+            self.next_step_name = "sync_descriptor_and_cleanup"
+            return True
+
+        if self.next_step_name == "sync_descriptor_and_cleanup":
+            assert self._intent is not None
+            try:
+                if self.bug_mode.unlink_intent_before_descriptor_sync:
+                    if self.fs.is_file(intent_path):
+                        self.fs.unlink(intent_path, actor=self.actor_id)
+                    self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+                else:
+                    self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+                    if self.fs.is_file(intent_path):
+                        self.fs.unlink(intent_path, actor=self.actor_id)
+                        self.fs.sync_dir(self.store_dir, actor=self.actor_id)
+            except IoError as err:
+                self._release_lock()
+                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                return False
+            self._release_lock()
+            self._finish(Ack(version=1, value={"store_id": self._intent["store_id"], "adopted": False}))
+            return False
+
+        raise AssertionError(f"Unknown Init step: {self.next_step_name}")
+
+    def _reconcile_gen1_conflict(self, gen1_manifest: str) -> bool:
+        """D1 reconciliation on EEXIST or ambiguous error linking gen-1 manifest."""
+        assert self._intent is not None
+        assert self._gen1_snap is not None
+        assert self._gen1_tmp_manifest is not None
+
+        if self.bug_mode.unlink_gen1_snapshot_on_eexist_blindly:
+            # BUGGY: deletes own snapshot BEFORE inspecting commits/000000000001.json!
+            try:
+                self.fs.unlink(f"{self.store_dir}/snapshots/{self._gen1_snap}", actor=self.actor_id)
+                self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
+            except FSError:
+                pass
+            self.next_step_name = "publish_descriptor"
+            return True
+
+        try:
+            if not self.fs.is_file(gen1_manifest):
+                raise CorruptStoreError("Gen-1 manifest missing after ambiguous link error")
+            manifest = self.fs.read_json(gen1_manifest)
+        except (CorruptStoreError, IoError) as err:
+            # Preserve ALL files on unreadable/missing receipt!
+            self._release_lock()
+            self._finish(
+                OutcomeUnknown(
+                    attempt_id=self.generated_attempt_id,
+                    version=1,
+                    reason=str(err),
+                )
+            )
+            return False
+
+        # Own attempt won!
+        if (
+            manifest.get("attempt_id") == self.generated_attempt_id
+            and manifest.get("snapshot") == self._gen1_snap
+            and manifest.get("store_id") == self._intent["store_id"]
+        ):
+            try:
+                verify_snapshot_entry(
+                    self.fs,
+                    self.store_dir,
+                    1,
+                    expected_store_id=self._intent["store_id"],
+                    expected_blobs_mode=self._intent["blobs_mode"],
+                )
+                self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
+            except (CorruptStoreError, IoError) as err:
+                self._release_lock()
+                self._finish(
+                    OutcomeUnknown(
+                        attempt_id=self.generated_attempt_id,
+                        version=1,
+                        reason=str(err),
+                    )
+                )
+                return False
+            self.next_step_name = "sync_gen1_commits"
+            return True
+
+        # Proven other attempt won.
+        if isinstance(manifest.get("attempt_id"), str) and manifest["attempt_id"] != self.generated_attempt_id:
+            try:
+                self.fs.unlink(self._gen1_tmp_manifest, actor=self.actor_id)
+            except FSError:
+                pass
+            if self._gen1_snap != manifest.get("snapshot"):
+                try:
+                    self.fs.unlink(
+                        f"{self.store_dir}/snapshots/{self._gen1_snap}", actor=self.actor_id
+                    )
+                except FSError:
+                    pass
+            if self.fs.is_file(f"{self.store_dir}/fsqlite.json"):
+                self._release_lock()
+                self._finish(self._adopt_existing_store())
+                return False
+            if self.mode == "init":
+                self._release_lock()
+                self._finish(
+                    ErrorOutcome(
+                        "STORE_ALREADY_EXISTS",
+                        "StoreAlreadyExistsError",
+                        "Gen-1 already committed by another initializer",
+                    )
+                )
+                return False
+            try:
+                win_manifest, _ = verify_snapshot_entry(
+                    self.fs,
+                    self.store_dir,
+                    1,
+                    expected_store_id=self._intent["store_id"],
+                    expected_blobs_mode=self._intent["blobs_mode"],
+                    expected_schema_version=self._intent["schema_version"],
+                )
+                self.fs.sync_file(
+                    f"{self.store_dir}/snapshots/{win_manifest['snapshot']}",
+                    actor=self.actor_id,
+                )
+                self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.actor_id)
+                self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.actor_id)
+            except (CorruptStoreError, IoError) as err:
+                self._release_lock()
+                self._finish(ErrorOutcome(err.code, type(err).__name__, str(err)))
+                return False
+            self.next_step_name = "publish_descriptor"
+            return True
+
+        # Inconsistent receipt -> preserve all files.
+        self._release_lock()
+        self._finish(
+            OutcomeUnknown(
+                attempt_id=self.generated_attempt_id,
+                version=1,
+                reason="Inconsistent gen-1 receipt",
+            )
+        )
+        return False
+
+    def run(self) -> Outcome:
+        while not self.done:
+            self.step()
+        assert self.outcome is not None
+        return self.outcome
+
+
+def assert_initialized_store_durable(
+    fs: CrashableFS,
+    expected_options: StoreOptions,
+    expected_store_id: str | None = None,
+    store_dir: str = "/store",
+) -> str:
+    """Assert that after ANY crash, an acknowledged initialized store is fully intact."""
+    for variant in fs.crash_variants():
+        desc_path = f"{store_dir}/fsqlite.json"
+        if not variant.is_file(desc_path):
+            raise AssertionError("Init durability violated: fsqlite.json lost after crash")
+        desc = variant.read_json(desc_path)
+        if expected_options.conflicts_with_descriptor(desc):
+            raise AssertionError(f"Init options mismatch after crash: {desc}")
+        sid = desc["store_id"]
+        if expected_store_id is not None and sid != expected_store_id:
+            raise AssertionError(f"store_id changed across crash: {sid} != {expected_store_id}")
+        if desc["engine"] == "wal":
+            db_path = f"{store_dir}/data.sqlite"
+            if not variant.is_file(db_path):
+                raise AssertionError("Init durability violated: data.sqlite lost after crash")
+            db = decode_db(variant.read_file(db_path))
+            if db["fsqlite_meta"]["store_id"] != sid:
+                raise AssertionError("data.sqlite store_id mismatch after crash")
+        else:
+            manifest, _ = verify_snapshot_entry(
+                variant,
+                store_dir,
+                1,
+                expected_store_id=sid,
+                expected_blobs_mode=desc["blobs_mode"],
+            )
+            if manifest.get("parent_snapshot") is not None:
+                raise AssertionError("Gen-1 parent_snapshot must be null")
+    return fs.read_json(f"{store_dir}/fsqlite.json")["store_id"]
+
+
+# ---------------------------------------------------------------------------
+# Model 2 — snapshot Irrevocable link(2) CAS (A1, A2, A7, C5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SnapshotFaultMode:
+    """Negative-test bug flags for Model 2."""
+
+    naive_unlink_and_retry_if_head_advanced: bool = False
+
+
+def bootstrap_snapshot_store(
+    fs: CrashableFS,
+    *,
+    store_dir: str = "/store",
+    store_id: str = "store-0001",
+    blobs_mode: Literal["none", "cache", "cas", "projection"] = "none",
+    schema_version: int = 1,
+    initial_counter: int = 0,
+) -> None:
+    """Durably initialize a clean f2.0 snapshot store at generation 1."""
+    fs.ensure_dir(store_dir)
+    fs.ensure_dir(f"{store_dir}/locks")
+    fs.ensure_dir(f"{store_dir}/commits")
+    fs.ensure_dir(f"{store_dir}/snapshots")
+    fs.ensure_dir(f"{store_dir}/inbox")
+    if blobs_mode in ("cas", "cache"):
+        fs.ensure_dir(f"{store_dir}/blobs")
+        fs.ensure_dir(f"{store_dir}/blobs/.trash")
+        fs.ensure_dir(f"{store_dir}/blobs/{'cas' if blobs_mode == 'cas' else 'cache'}")
+    snap_name = f"{gen_str(1)}-init.sqlite"
+    payload = encode_db(
+        make_db_payload(
+            store_id=store_id,
+            engine="snapshot",
+            blobs_mode=blobs_mode,
+            schema_version=schema_version,
+            counter=initial_counter,
+        )
+    )
+    snap_path = f"{store_dir}/snapshots/{snap_name}"
+    fs.write_file(snap_path, payload, excl=True)
+    fs.sync_file(snap_path)
+    fs.sync_dir(f"{store_dir}/snapshots")
+    manifest = {
+        "version": 1,
+        "attempt_id": "init",
+        "snapshot": snap_name,
+        "parent_snapshot": None,
+        "store_id": store_id,
+        "schema_version": schema_version,
+        "sha256": sha256_hex(payload),
+        "bytes": len(payload),
+        "created_at": "2026-12-20T00:00:00.000Z",
+        "writer_id": "bootstrap",
+    }
+    mpath = f"{store_dir}/commits/{gen_str(1)}.json"
+    fs.write_json(mpath, manifest, excl=True)
+    fs.sync_file(mpath)
+    fs.sync_dir(f"{store_dir}/commits")
+    desc = {
+        "format": FORMAT_VERSION,
+        "store_id": store_id,
+        "engine": "snapshot",
+        "durability": "authoritative",
+        "blobs_mode": blobs_mode,
+        "app_id": APP_ID,
+        "created_at": "2026-12-20T00:00:00.000Z",
+    }
+    dpath = f"{store_dir}/fsqlite.json"
+    fs.write_json(dpath, desc, excl=True)
+    fs.sync_file(dpath)
+    fs.sync_dir(store_dir)
+
+
+class SnapshotCounterWriter:
+    """Steppable snapshot CAS writer incrementing ``counter`` by ``delta``."""
+
+    def __init__(
+        self,
+        fs: CrashableFS,
+        writer_id: str,
+        *,
+        delta: int = 1,
+        retryable: bool = True,
+        max_retries: int = 6,
+        store_dir: str = "/store",
+        bug_mode: SnapshotFaultMode | None = None,
+    ) -> None:
+        self.fs = fs
+        self.writer_id = writer_id
+        self.delta = delta
+        self.retryable = retryable
+        self.max_retries = max_retries
+        self.store_dir = store_dir
+        self.bug_mode = bug_mode or SnapshotFaultMode()
+
+        self.next_step_name = "resolve_base"
+        self.outcome: Outcome | None = None
+        self.callbacks_invoked = 0
+        self._attempt_seq = 0
+        self._attempt_id = ""
+        self._target_version = 0
+        self._base_manifest: dict[str, Any] = {}
+        self._base_db: dict[str, Any] = {}
+        self._snap_name = ""
+        self._tmp_manifest = ""
+        self._store_id = ""
+
+    @property
+    def done(self) -> bool:
+        return self.outcome is not None
+
+    def _finish(self, outcome: Outcome) -> None:
+        self.outcome = outcome
+        self.next_step_name = "done"
+        self.fs.record_ack(self.writer_id, "SnapshotCAS", outcome)
+
+    def step(self) -> bool:
+        if self.done:
+            return False
+
+        if self.next_step_name == "resolve_base":
+            try:
+                desc = self.fs.read_json(f"{self.store_dir}/fsqlite.json")
+                self._store_id = desc["store_id"]
+                head, _ = resolve_head(self.fs, self.store_dir)
+                if head < 1:
+                    raise CorruptStoreError("No committed generation")
+                # Mandatory unmodified base checksum verification (C5) BEFORE callback.
+                manifest, db = verify_snapshot_entry(
+                    self.fs,
+                    self.store_dir,
+                    head,
+                    expected_store_id=self._store_id,
+                    expected_blobs_mode=desc["blobs_mode"],
+                )
+            except (CorruptStoreError, IoError) as err:
+                self._finish(ErrorOutcome(err.code, type(err).__name__, str(err)))
+                return False
+
+            self._base_manifest = manifest
+            self._base_db = db
+            self._target_version = head + 1
+            self._attempt_seq += 1
+            self._attempt_id = f"{self.writer_id}-a{self._attempt_seq}"
+            self.next_step_name = "stage_snapshot"
+            return True
+
+        if self.next_step_name == "stage_snapshot":
+            self.callbacks_invoked += 1
+            new_db = json.loads(json.dumps(self._base_db))
+            new_db["counter"] = int(new_db["counter"]) + self.delta
+            payload = encode_db(new_db)
+
+            self._snap_name = f"{gen_str(self._target_version)}-{self._attempt_id}.sqlite"
+            tmp_snap = f"{self.store_dir}/snapshots/.tmp-{self._attempt_id}.sqlite"
+            final_snap = f"{self.store_dir}/snapshots/{self._snap_name}"
+            self.fs.write_file(tmp_snap, payload, excl=True, actor=self.writer_id)
+            self.fs.sync_file(tmp_snap, actor=self.writer_id)
+            self.fs.rename(tmp_snap, final_snap, actor=self.writer_id)
+            self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.writer_id)
+
+            manifest_doc = {
+                "version": self._target_version,
+                "attempt_id": self._attempt_id,
+                "snapshot": self._snap_name,
+                "parent_snapshot": self._base_manifest["snapshot"],
+                "store_id": self._store_id,
+                "schema_version": new_db["user_version"],
+                "sha256": sha256_hex(payload),
+                "bytes": len(payload),
+                "created_at": "2026-12-20T00:00:00.000Z",
+                "writer_id": self.writer_id,
+            }
+            self._tmp_manifest = f"{self.store_dir}/commits/.tmp-{self._attempt_id}.json"
+            self.fs.write_json(self._tmp_manifest, manifest_doc, excl=True, actor=self.writer_id)
+            self.fs.sync_file(self._tmp_manifest, actor=self.writer_id)
+            self.next_step_name = "link_commit"
+            return True
+
+        if self.next_step_name == "link_commit":
+            dest = f"{self.store_dir}/commits/{gen_str(self._target_version)}.json"
+            try:
+                self.fs.link(self._tmp_manifest, dest, actor=self.writer_id)
+            except FSError as err:
+                if err.code == "EEXIST":
+                    return self._reconcile_commit(dest)
+                self._cleanup_loser_files()
+                self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                return False
+            except IoError as err:
+                if err.errno in ("EOPNOTSUPP", "ENOSYS", "EXDEV"):
+                    self._cleanup_loser_files()
+                    self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                    return False
+                if err.errno in ("ETIMEDOUT", "EIO", "ESTALE"):
+                    return self._reconcile_commit(dest)
+                self._finish(
+                    OutcomeUnknown(self._attempt_id, self._target_version, str(err))
+                )
+                return False
+            self.next_step_name = "sync_commit_dir"
+            return True
+
+        if self.next_step_name == "sync_commit_dir":
+            if self.bug_mode.naive_unlink_and_retry_if_head_advanced:
+                # BUGGY (A1 counterexample): if head already advanced past target_version,
+                # unlink our own published slot and retry!
+                head, _ = resolve_head(self.fs, self.store_dir)
+                if head > self._target_version:
+                    dest = f"{self.store_dir}/commits/{gen_str(self._target_version)}.json"
+                    try:
+                        self.fs.unlink(dest, actor=self.writer_id)
+                    except FSError:
+                        pass
+                    self._cleanup_loser_files()
+                    self.next_step_name = "resolve_base"
+                    return True
+            try:
+                self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.writer_id)
+            except IoError as err:
+                # Preserve ALL files (receipt + snapshot + tmp) and report OutcomeUnknown!
+                self._finish(
+                    OutcomeUnknown(self._attempt_id, self._target_version, str(err))
+                )
+                return False
+            try:
+                self.fs.unlink(self._tmp_manifest, actor=self.writer_id)
+            except FSError:
+                pass
+            self._finish(Ack(version=self._target_version, value=self._attempt_id))
+            return False
+
+        raise AssertionError(f"Unknown SnapshotCounterWriter step: {self.next_step_name}")
+
+    def _cleanup_loser_files(self) -> None:
+        try:
+            self.fs.unlink(self._tmp_manifest, actor=self.writer_id)
+        except FSError:
+            pass
+        try:
+            self.fs.unlink(f"{self.store_dir}/snapshots/{self._snap_name}", actor=self.writer_id)
+        except FSError:
+            pass
+
+    def _reconcile_commit(self, dest: str) -> bool:
+        try:
+            if not self.fs.is_file(dest):
+                raise CorruptStoreError("Target commit missing after ambiguous link error")
+            manifest = self.fs.read_json(dest)
+        except (CorruptStoreError, IoError) as err:
+            # Indeterminate -> preserve ALL files!
+            self._finish(OutcomeUnknown(self._attempt_id, self._target_version, str(err)))
+            return False
+
+        if (
+            manifest.get("attempt_id") == self._attempt_id
+            and manifest.get("snapshot") == self._snap_name
+            and manifest.get("store_id") == self._store_id
+        ):
+            # Own attempt won (lost link reply / own EEXIST)!
+            self.next_step_name = "sync_commit_dir"
+            return True
+
+        if isinstance(manifest.get("attempt_id"), str) and manifest["attempt_id"] != self._attempt_id:
+            # Proven loser: unlink ONLY our own staging/snapshot files.
+            self._cleanup_loser_files()
+            if self.retryable and self._attempt_seq <= self.max_retries:
+                self.next_step_name = "resolve_base"
+                return True
+            self._finish(Conflict("CAS race lost"))
+            return False
+
+        self._finish(
+            OutcomeUnknown(self._attempt_id, self._target_version, "Inconsistent manifest")
+        )
+        return False
+
+    def run(self) -> Outcome:
+        while not self.done:
+            self.step()
+        assert self.outcome is not None
+        return self.outcome
+
+
+def assert_snapshot_store_invariants(
+    fs: CrashableFS,
+    *,
+    store_dir: str = "/store",
+    acked_versions: set[int] | None = None,
+    allow_reclaimed_historical: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Verify gap-free commits/1..H, checksums, parent chains, and acked durability."""
+    desc = fs.read_json(f"{store_dir}/fsqlite.json")
+    sid = desc["store_id"]
+    head, _ = resolve_head(fs, store_dir)
+    if head < 1:
+        raise AssertionError("Snapshot store has no head generation")
+    if acked_versions:
+        for v in acked_versions:
+            if v > head:
+                raise AssertionError(f"Acknowledged version {v} vanished (head={head})")
+    prev_snap: str | None = None
+    head_db: dict[str, Any] = {}
+    for v in range(1, head + 1):
+        mpath = f"{store_dir}/commits/{gen_str(v)}.json"
+        if not fs.is_file(mpath):
+            raise AssertionError(f"Gap-free receipt invariant violated: missing {mpath}")
+        manifest = fs.read_json(mpath)
+        if manifest.get("version") != v or manifest.get("store_id") != sid:
+            raise AssertionError(f"Invalid manifest at gen {v}: {manifest}")
+        if v == 1:
+            if manifest.get("parent_snapshot") is not None:
+                raise AssertionError("Gen-1 parent_snapshot must be null")
+        else:
+            if manifest.get("parent_snapshot") != prev_snap:
+                raise AssertionError(
+                    f"Broken parent_snapshot chain at gen {v}: "
+                    f"{manifest.get('parent_snapshot')} != {prev_snap}"
+                )
+        snap_path = f"{store_dir}/snapshots/{manifest['snapshot']}"
+        if v == head or not allow_reclaimed_historical or fs.is_file(snap_path):
+            _, db = verify_snapshot_entry(
+                fs,
+                store_dir,
+                v,
+                expected_store_id=sid,
+                expected_blobs_mode=desc["blobs_mode"],
+            )
+            if v == head:
+                head_db = db
+        prev_snap = manifest["snapshot"]
+    return head, head_db
+
+
+# ---------------------------------------------------------------------------
+# Model 3 — inbox/ Coalescing & Durable Cleanup (C1)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InboxFaultMode:
+    """Negative-test bug flags for Model 3."""
+
+    skip_sync_commits_before_fast_unlink: bool = False
+    skip_sync_commits_before_post_unlink: bool = False
+    skip_sync_inbox_before_prune: bool = False
+
+
+def produce_inbox_envelope(
+    fs: CrashableFS,
+    envelope_id: str,
+    *,
+    payload: dict[str, Any] | None = None,
+    store_dir: str = "/store",
+    actor: str = "producer",
+) -> str:
+    """Durably publish an immutable envelope to inbox/<id>.json."""
+    inbox_dir = f"{store_dir}/inbox"
+    fs.ensure_dir(inbox_dir, actor=actor)
+    tmp = f"{inbox_dir}/.tmp-{envelope_id}.json"
+    dest = f"{inbox_dir}/{envelope_id}.json"
+    doc = {
+        "id": envelope_id,
+        "created_at": "2026-12-20T00:00:00.000Z",
+        "producer": actor,
+        "kind": "event.apply",
+        "payload": payload if payload is not None else {"event": envelope_id},
+    }
+    fs.write_json(tmp, doc, excl=True, actor=actor)
+    fs.sync_file(tmp, actor=actor)
+    fs.rename(tmp, dest, actor=actor)
+    fs.sync_dir(inbox_dir, actor=actor)
+    fs.record_ack(actor, "InboxProduce", Ack(value=envelope_id))
+    return dest
+
+
+def list_pending_envelopes(fs: CrashableFS, store_dir: str = "/store") -> list[str]:
+    inbox_dir = f"{store_dir}/inbox"
+    if not fs.is_dir(inbox_dir):
+        return []
+    out: list[str] = []
+    for name in fs.listdir(inbox_dir):
+        if name.startswith(".") or not name.endswith(".json"):
+            continue
+        out.append(name[:-5])
+    return sorted(out)
+
+
+class InboxDrainerSession:
+    """Steppable inbox coalescer supporting normal commit, fast-path unlink, and safe pruning."""
+
+    def __init__(
+        self,
+        fs: CrashableFS,
+        drainer_id: str,
+        *,
+        max_batch: int = 1000,
+        store_dir: str = "/store",
+        bug_mode: InboxFaultMode | None = None,
+    ) -> None:
+        self.fs = fs
+        self.drainer_id = drainer_id
+        self.max_batch = max_batch
+        self.store_dir = store_dir
+        self.bug_mode = bug_mode or InboxFaultMode()
+
+        self.next_step_name = "scan"
+        self.outcome: Outcome | None = None
+        self._attempt_seq = 0
+        self._attempt_id = ""
+        self._store_id = ""
+        self._base_manifest: dict[str, Any] = {}
+        self._base_db: dict[str, Any] = {}
+        self._target_version = 0
+        self._batch_ids: list[str] = []
+        self._new_ids: list[str] = []
+        self._snap_name = ""
+        self._tmp_manifest = ""
+
+    @property
+    def done(self) -> bool:
+        return self.outcome is not None
+
+    def _finish(self, outcome: Outcome) -> None:
+        self.outcome = outcome
+        self.next_step_name = "done"
+        self.fs.record_ack(self.drainer_id, "InboxDrain", outcome)
+
+    def step(self) -> bool:
+        if self.done:
+            return False
+
+        if self.next_step_name == "scan":
+            pending = list_pending_envelopes(self.fs, self.store_dir)[: self.max_batch]
+            if not pending:
+                self._finish(Ack(value={"applied": [], "cleaned": []}))
+                return False
+            desc = self.fs.read_json(f"{self.store_dir}/fsqlite.json")
+            self._store_id = desc["store_id"]
+            head, _ = resolve_head(self.fs, self.store_dir)
+            manifest, db = verify_snapshot_entry(
+                self.fs,
+                self.store_dir,
+                head,
+                expected_store_id=self._store_id,
+                expected_blobs_mode=desc["blobs_mode"],
+            )
+            self._base_manifest = manifest
+            self._base_db = db
+            self._batch_ids = pending
+            applied_set = set(db["fsqlite_inbox_applied"])
+            self._new_ids = [eid for eid in pending if eid not in applied_set]
+            if not self._new_ids:
+                # Fast-path idempotent unlink!
+                self.next_step_name = (
+                    "fast_unlink_inbox"
+                    if self.bug_mode.skip_sync_commits_before_fast_unlink
+                    else "fast_sync_commits"
+                )
+                return True
+            self._target_version = head + 1
+            self._attempt_seq += 1
+            self._attempt_id = f"{self.drainer_id}-a{self._attempt_seq}"
+            self.next_step_name = "stage_commit"
+            return True
+
+        if self.next_step_name == "fast_sync_commits":
+            try:
+                self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.drainer_id)
+            except IoError as err:
+                # Preserve ALL inbox files!
+                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                return False
+            self.next_step_name = "fast_unlink_inbox"
+            return True
+
+        if self.next_step_name == "fast_unlink_inbox":
+            for eid in self._batch_ids:
+                try:
+                    self.fs.unlink(f"{self.store_dir}/inbox/{eid}.json", actor=self.drainer_id)
+                except FSError:
+                    pass
+            self.next_step_name = "fast_sync_inbox"
+            return True
+
+        if self.next_step_name == "fast_sync_inbox":
+            try:
+                self.fs.sync_dir(f"{self.store_dir}/inbox", actor=self.drainer_id)
+            except IoError as err:
+                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                return False
+            self._finish(Ack(version=self._base_manifest["version"], value={"applied": [], "cleaned": list(self._batch_ids)}))
+            return False
+
+        if self.next_step_name == "stage_commit":
+            new_db = json.loads(json.dumps(self._base_db))
+            applied_set = set(new_db["fsqlite_inbox_applied"])
+            for eid in self._new_ids:
+                if eid not in applied_set:
+                    new_db["applied_events"].append(eid)
+                    applied_set.add(eid)
+            new_db["fsqlite_inbox_applied"] = sorted(applied_set)
+            payload = encode_db(new_db)
+
+            self._snap_name = f"{gen_str(self._target_version)}-{self._attempt_id}.sqlite"
+            tmp_snap = f"{self.store_dir}/snapshots/.tmp-{self._attempt_id}.sqlite"
+            final_snap = f"{self.store_dir}/snapshots/{self._snap_name}"
+            self.fs.write_file(tmp_snap, payload, excl=True, actor=self.drainer_id)
+            self.fs.sync_file(tmp_snap, actor=self.drainer_id)
+            self.fs.rename(tmp_snap, final_snap, actor=self.drainer_id)
+            self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.drainer_id)
+
+            manifest_doc = {
+                "version": self._target_version,
+                "attempt_id": self._attempt_id,
+                "snapshot": self._snap_name,
+                "parent_snapshot": self._base_manifest["snapshot"],
+                "store_id": self._store_id,
+                "schema_version": new_db["user_version"],
+                "sha256": sha256_hex(payload),
+                "bytes": len(payload),
+                "created_at": "2026-12-20T00:00:00.000Z",
+                "writer_id": self.drainer_id,
+            }
+            self._tmp_manifest = f"{self.store_dir}/commits/.tmp-{self._attempt_id}.json"
+            self.fs.write_json(self._tmp_manifest, manifest_doc, excl=True, actor=self.drainer_id)
+            self.fs.sync_file(self._tmp_manifest, actor=self.drainer_id)
+            self.next_step_name = "link_commit"
+            return True
+
+        if self.next_step_name == "link_commit":
+            dest = f"{self.store_dir}/commits/{gen_str(self._target_version)}.json"
+            try:
+                self.fs.link(self._tmp_manifest, dest, actor=self.drainer_id)
+            except FSError as err:
+                if err.code == "EEXIST":
+                    manifest = self.fs.read_json(dest)
+                    if manifest.get("attempt_id") == self._attempt_id:
+                        self.next_step_name = (
+                            "post_unlink_inbox"
+                            if self.bug_mode.skip_sync_commits_before_post_unlink
+                            else "sync_commit_dir"
+                        )
+                        return True
+                    # Lost race: preserve ALL inbox files, clean only own staging files, retry!
+                    try:
+                        self.fs.unlink(self._tmp_manifest, actor=self.drainer_id)
+                    except FSError:
+                        pass
+                    try:
+                        self.fs.unlink(
+                            f"{self.store_dir}/snapshots/{self._snap_name}",
+                            actor=self.drainer_id,
+                        )
+                    except FSError:
+                        pass
+                    self.next_step_name = "scan"
+                    return True
+                self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                return False
+            except IoError as err:
+                # Preserve ALL inbox files!
+                self._finish(OutcomeUnknown(self._attempt_id, self._target_version, str(err)))
+                return False
+            self.next_step_name = (
+                "post_unlink_inbox"
+                if self.bug_mode.skip_sync_commits_before_post_unlink
+                else "sync_commit_dir"
+            )
+            return True
+
+        if self.next_step_name == "sync_commit_dir":
+            try:
+                self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.drainer_id)
+            except IoError as err:
+                # Preserve ALL inbox files and commit files!
+                self._finish(OutcomeUnknown(self._attempt_id, self._target_version, str(err)))
+                return False
+            try:
+                self.fs.unlink(self._tmp_manifest, actor=self.drainer_id)
+            except FSError:
+                pass
+            self.next_step_name = "post_unlink_inbox"
+            return True
+
+        if self.next_step_name == "post_unlink_inbox":
+            for eid in self._batch_ids:
+                try:
+                    self.fs.unlink(f"{self.store_dir}/inbox/{eid}.json", actor=self.drainer_id)
+                except FSError:
+                    pass
+            self.next_step_name = "post_sync_inbox"
+            return True
+
+        if self.next_step_name == "post_sync_inbox":
+            try:
+                self.fs.sync_dir(f"{self.store_dir}/inbox", actor=self.drainer_id)
+            except IoError as err:
+                self._finish(ErrorOutcome(err.code, "IoError", str(err)))
+                return False
+            self._finish(
+                Ack(
+                    version=self._target_version,
+                    value={"applied": list(self._new_ids), "cleaned": list(self._batch_ids)},
+                )
+            )
+            return False
+
+        raise AssertionError(f"Unknown InboxDrainer step: {self.next_step_name}")
+
+    def run(self) -> Outcome:
+        while not self.done:
+            self.step()
+        assert self.outcome is not None
+        return self.outcome
+
+
+class InboxPrunerSession:
+    """Steppable pruner for fsqlite_inbox_applied (C1 third crash cut)."""
+
+    def __init__(
+        self,
+        fs: CrashableFS,
+        pruner_id: str,
+        prune_ids: list[str],
+        *,
+        store_dir: str = "/store",
+        bug_mode: InboxFaultMode | None = None,
+    ) -> None:
+        self.fs = fs
+        self.pruner_id = pruner_id
+        self.prune_ids = list(prune_ids)
+        self.store_dir = store_dir
+        self.bug_mode = bug_mode or InboxFaultMode()
+        self.next_step_name = "check_absence"
+        self.outcome: Outcome | None = None
+        self._eligible: list[str] = []
+
+    @property
+    def done(self) -> bool:
+        return self.outcome is not None
+
+    def _finish(self, outcome: Outcome) -> None:
+        self.outcome = outcome
+        self.next_step_name = "done"
+        self.fs.record_ack(self.pruner_id, "InboxPrune", outcome)
+
+    def step(self) -> bool:
+        if self.done:
+            return False
+
+        if self.next_step_name == "check_absence":
+            self._eligible = [
+                eid
+                for eid in self.prune_ids
+                if not self.fs.is_file(f"{self.store_dir}/inbox/{eid}.json")
+            ]
+            if not self._eligible:
+                self._finish(Ack(value={"pruned": []}))
+                return False
+            self.next_step_name = (
+                "commit_prune"
+                if self.bug_mode.skip_sync_inbox_before_prune
+                else "sync_inbox_absence"
+            )
+            return True
+
+        if self.next_step_name == "sync_inbox_absence":
+            self.fs.sync_dir(f"{self.store_dir}/inbox", actor=self.pruner_id)
+            self.next_step_name = "commit_prune"
+            return True
+
+        if self.next_step_name == "commit_prune":
+            desc = self.fs.read_json(f"{self.store_dir}/fsqlite.json")
+            head, _ = resolve_head(self.fs, self.store_dir)
+            manifest, db = verify_snapshot_entry(
+                self.fs,
+                self.store_dir,
+                head,
+                expected_store_id=desc["store_id"],
+                expected_blobs_mode=desc["blobs_mode"],
+            )
+            new_db = json.loads(json.dumps(db))
+            new_db["fsqlite_inbox_applied"] = [
+                eid for eid in new_db["fsqlite_inbox_applied"] if eid not in self._eligible
+            ]
+            payload = encode_db(new_db)
+            target = head + 1
+            att = f"{self.pruner_id}-prune-{target}"
+            snap_name = f"{gen_str(target)}-{att}.sqlite"
+            tmp_snap = f"{self.store_dir}/snapshots/.tmp-{att}.sqlite"
+            final_snap = f"{self.store_dir}/snapshots/{snap_name}"
+            self.fs.write_file(tmp_snap, payload, excl=True, actor=self.pruner_id)
+            self.fs.sync_file(tmp_snap, actor=self.pruner_id)
+            self.fs.rename(tmp_snap, final_snap, actor=self.pruner_id)
+            self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.pruner_id)
+
+            mdoc = {
+                "version": target,
+                "attempt_id": att,
+                "snapshot": snap_name,
+                "parent_snapshot": manifest["snapshot"],
+                "store_id": desc["store_id"],
+                "schema_version": new_db["user_version"],
+                "sha256": sha256_hex(payload),
+                "bytes": len(payload),
+                "created_at": "2026-12-20T00:00:00.000Z",
+                "writer_id": self.pruner_id,
+            }
+            tmp_m = f"{self.store_dir}/commits/.tmp-{att}.json"
+            self.fs.write_json(tmp_m, mdoc, excl=True, actor=self.pruner_id)
+            self.fs.sync_file(tmp_m, actor=self.pruner_id)
+            self.fs.link(tmp_m, f"{self.store_dir}/commits/{gen_str(target)}.json", actor=self.pruner_id)
+            self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.pruner_id)
+            self.fs.unlink(tmp_m, actor=self.pruner_id)
+            self._finish(Ack(version=target, value={"pruned": list(self._eligible)}))
+            return False
+
+        raise AssertionError(f"Unknown InboxPruner step: {self.next_step_name}")
+
+    def run(self) -> Outcome:
+        while not self.done:
+            self.step()
+        assert self.outcome is not None
+        return self.outcome
+
+
+def drain_to_quiescence(fs: CrashableFS, *, store_dir: str = "/store", actor: str = "recovery") -> dict[str, Any]:
+    """Run clean crash-recovery drain until inbox/ is empty and return head DB."""
+    for i in range(16):
+        if not list_pending_envelopes(fs, store_dir):
+            break
+        out = InboxDrainerSession(fs, f"{actor}-{i}", store_dir=store_dir).run()
+        if not isinstance(out, Ack):
+            raise AssertionError(f"Recovery drain failed: {out}")
+    _, head_db = assert_snapshot_store_invariants(fs, store_dir=store_dir)
+    return head_db
+
+
+def assert_inbox_exactly_once_across_crashes(
+    fs: CrashableFS,
+    expected_envelopes: set[str],
+    *,
+    store_dir: str = "/store",
+) -> int:
+    """Explore ALL crash variants, recover each, and verify exact-once semantics."""
+    variants = fs.crash_variants()
+    for variant in variants:
+        head_db = drain_to_quiescence(variant, store_dir=store_dir)
+        applied: list[str] = head_db["applied_events"]
+        if len(applied) != len(set(applied)):
+            raise AssertionError(f"Inbox double-applied event after crash: {applied}")
+        if set(applied) != expected_envelopes:
+            raise AssertionError(
+                f"Inbox lost or unexpected event after crash: got {set(applied)}, expected {expected_envelopes}"
+            )
+    return len(variants)
+
+
+# ---------------------------------------------------------------------------
+# Model 5 — CasBlobs Dual-Path Durability & Quiescent GC (A5, A6, C2, C5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CasBlobFaultMode:
+    """Negative-test bug flags for Model 5 blob writes."""
+
+    skip_eexist_sync_file: bool = False
+    skip_eexist_sync_shard_dir: bool = False
+    skip_eexist_sync_cas_dir: bool = False
+
+
+@dataclass(frozen=True)
+class GCFaultMode:
+    """Negative-test bug flags for Model 5 quiescent GC."""
+
+    skip_protected_checksum_check: bool = False
+    skip_head_sync_before_delete: bool = False
+
+
+class CasBlobWriterSession:
+    """Steppable 3-step write-ahead CAS blob + pointer-last commit session."""
+
+    def __init__(
+        self,
+        fs: CrashableFS,
+        writer_id: str,
+        blob_bytes: bytes,
+        *,
+        store_dir: str = "/store",
+        bug_mode: CasBlobFaultMode | None = None,
+    ) -> None:
+        self.fs = fs
+        self.writer_id = writer_id
+        self.blob_bytes = blob_bytes
+        self.digest = sha256_hex(blob_bytes)
+        self.shard = self.digest[:2]
+        self.store_dir = store_dir
+        self.bug_mode = bug_mode or CasBlobFaultMode()
+
+        self.cas_dir = f"{store_dir}/blobs/cas"
+        self.shard_dir = f"{self.cas_dir}/{self.shard}"
+        self.blob_path = f"{self.shard_dir}/{self.digest}"
+        self.tmp_blob = f"{store_dir}/blobs/.tmp-{writer_id}-{self.digest[:8]}"
+
+        self.next_step_name = "stage_blob"
+        self.outcome: Outcome | None = None
+        self._dedup_hit = False
+
+    @property
+    def done(self) -> bool:
+        return self.outcome is not None
+
+    def _finish(self, outcome: Outcome) -> None:
+        self.outcome = outcome
+        self.next_step_name = "done"
+        self.fs.record_ack(self.writer_id, "CasBlobWrite", outcome)
+
+    def step(self) -> bool:
+        if self.done:
+            return False
+
+        if self.next_step_name == "stage_blob":
+            self.fs.write_file(self.tmp_blob, self.blob_bytes, excl=True, actor=self.writer_id)
+            self.fs.sync_file(self.tmp_blob, actor=self.writer_id)
+            self.next_step_name = "ensure_shard"
+            return True
+
+        if self.next_step_name == "ensure_shard":
+            if not self.fs.is_dir(self.shard_dir):
+                # Deliberately do NOT sync cas_dir yet so tests can pause between mkdir/link/syncs!
+                self.fs.mkdir(self.shard_dir, actor=self.writer_id)
+            self.next_step_name = "link_blob"
+            return True
+
+        if self.next_step_name == "link_blob":
+            try:
+                self.fs.link(self.tmp_blob, self.blob_path, actor=self.writer_id)
+                self._dedup_hit = False
+                self.next_step_name = "sync_shard_dir"
+                return True
+            except FSError as err:
+                if err.code == "EEXIST":
+                    self._dedup_hit = True
+                    self.next_step_name = "eexist_verify_and_sync_file"
+                    return True
+                self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                return False
+
+        if self.next_step_name == "eexist_verify_and_sync_file":
+            try:
+                raw = self.fs.read_file(self.blob_path)
+            except FSError as err:
+                if err.code == "ENOENT":
+                    self.next_step_name = "link_blob"
+                    return True
+                self._finish(ErrorOutcome("IO_ERROR", "IoError", str(err)))
+                return False
+            if len(raw) != len(self.blob_bytes) or sha256_hex(raw) != self.digest:
+                self._finish(
+                    ErrorOutcome("CORRUPT_STORE", "CorruptStoreError", "Existing CAS blob corrupt")
+                )
+                return False
+            if not self.bug_mode.skip_eexist_sync_file:
+                self.fs.sync_file(self.blob_path, actor=self.writer_id)
+            self.next_step_name = "sync_shard_dir"
+            return True
+
+        if self.next_step_name == "sync_shard_dir":
+            if not (self._dedup_hit and self.bug_mode.skip_eexist_sync_shard_dir):
+                self.fs.sync_dir(self.shard_dir, actor=self.writer_id)
+            self.next_step_name = "sync_cas_dir"
+            return True
+
+        if self.next_step_name == "sync_cas_dir":
+            if not (self._dedup_hit and self.bug_mode.skip_eexist_sync_cas_dir):
+                self.fs.sync_dir(self.cas_dir, actor=self.writer_id)
+            self.next_step_name = "commit_pointer"
+            return True
+
+        if self.next_step_name == "commit_pointer":
+            desc = self.fs.read_json(f"{self.store_dir}/fsqlite.json")
+            head, _ = resolve_head(self.fs, self.store_dir)
+            manifest, db = verify_snapshot_entry(
+                self.fs,
+                self.store_dir,
+                head,
+                expected_store_id=desc["store_id"],
+                expected_blobs_mode=desc["blobs_mode"],
+            )
+            new_db = json.loads(json.dumps(db))
+            new_db["blob_pointers"].append(self.digest)
+            payload = encode_db(new_db)
+            target = head + 1
+            att = f"{self.writer_id}-ptr-{target}"
+            snap_name = f"{gen_str(target)}-{att}.sqlite"
+            tmp_snap = f"{self.store_dir}/snapshots/.tmp-{att}.sqlite"
+            final_snap = f"{self.store_dir}/snapshots/{snap_name}"
+            self.fs.write_file(tmp_snap, payload, excl=True, actor=self.writer_id)
+            self.fs.sync_file(tmp_snap, actor=self.writer_id)
+            self.fs.rename(tmp_snap, final_snap, actor=self.writer_id)
+            self.fs.sync_dir(f"{self.store_dir}/snapshots", actor=self.writer_id)
+
+            mdoc = {
+                "version": target,
+                "attempt_id": att,
+                "snapshot": snap_name,
+                "parent_snapshot": manifest["snapshot"],
+                "store_id": desc["store_id"],
+                "schema_version": new_db["user_version"],
+                "sha256": sha256_hex(payload),
+                "bytes": len(payload),
+                "created_at": "2026-12-20T00:00:00.000Z",
+                "writer_id": self.writer_id,
+            }
+            tmp_m = f"{self.store_dir}/commits/.tmp-{att}.json"
+            self.fs.write_json(tmp_m, mdoc, excl=True, actor=self.writer_id)
+            self.fs.sync_file(tmp_m, actor=self.writer_id)
+            self.fs.link(tmp_m, f"{self.store_dir}/commits/{gen_str(target)}.json", actor=self.writer_id)
+            self.fs.sync_dir(f"{self.store_dir}/commits", actor=self.writer_id)
+            self.fs.unlink(tmp_m, actor=self.writer_id)
+            # Retain blobs/.tmp until AFTER pointer commit succeeds!
+            try:
+                self.fs.unlink(self.tmp_blob, actor=self.writer_id)
+            except FSError:
+                pass
+            self._finish(Ack(version=target, value=self.digest))
+            return False
+
+        raise AssertionError(f"Unknown CasBlobWriter step: {self.next_step_name}")
+
+    def run(self) -> Outcome:
+        while not self.done:
+            self.step()
+        assert self.outcome is not None
+        return self.outcome
+
+
+def run_quiescent_gc(
+    fs: CrashableFS,
+    procs: ProcessTable,
+    identity: ProcessIdentity,
+    *,
+    store_dir: str = "/store",
+    dry_run: bool = True,
+    quiescent: bool = False,
+    retain: int = 2,
+    actor: str = "gc",
+    bug_mode: GCFaultMode | None = None,
+) -> Outcome:
+    """Execute f2.0 quiescent snapshot + CasBlobs + abandoned lock-staging GC."""
+    mode = bug_mode or GCFaultMode()
+    if retain < 1:
+        out = ErrorOutcome("INVALID_ARGUMENT", "InvalidArgumentError", "retain must be >= 1")
+        fs.record_ack(actor, "GC", out)
+        return out
+    if not dry_run and not quiescent:
+        out = ErrorOutcome(
+            "QUIESCENCE_REQUIRED",
+            "QuiescenceRequiredError",
+            "Destructive gc requires quiescent=True",
+        )
+        fs.record_ack(actor, "GC", out)
+        return out
+
+    lock = DirLockSession(
+        fs, procs, identity, token=f"gc-{actor}", store_dir=store_dir, lock_name="gc"
+    )
+    lock_out = lock.run()
+    if not isinstance(lock_out, Ack):
+        fs.record_ack(actor, "GC", lock_out)
+        return lock_out
+
+    try:
+        desc = fs.read_json(f"{store_dir}/fsqlite.json")
+        sid = desc["store_id"]
+        blobs_mode = desc["blobs_mode"]
+        head, _ = resolve_head(fs, store_dir)
+        if head < 1:
+            raise CorruptStoreError("Missing HEAD generation")
+
+        if not mode.skip_head_sync_before_delete:
+            fs.sync_dir(f"{store_dir}/commits", actor=actor)
+            fs.sync_dir(f"{store_dir}/snapshots", actor=actor)
+
+        min_protected = max(1, head - retain + 1)
+        protected_gens = list(range(min_protected, head + 1))
+
+        # Step 1 & 2: Verify EVERY protected snapshot checksum/integrity and blob_refs registry!
+        live_hashes: set[str] = set()
+        referenced_snap_files: set[str] = set()
+        for g in range(1, head + 1):
+            m = fs.read_json(f"{store_dir}/commits/{gen_str(g)}.json")
+            referenced_snap_files.add(m["snapshot"])
+
+        for g in protected_gens:
+            if mode.skip_protected_checksum_check:
+                m = fs.read_json(f"{store_dir}/commits/{gen_str(g)}.json")
+                raw = fs.read_file(f"{store_dir}/snapshots/{m['snapshot']}")
+                try:
+                    db = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    db = {"blob_pointers": [], "fsqlite_blob_refs": {"registry_version": 1}}
+            else:
+                _, db = verify_snapshot_entry(
+                    fs,
+                    store_dir,
+                    g,
+                    expected_store_id=sid,
+                    expected_blobs_mode=blobs_mode,
+                )
+            if blobs_mode == "cas":
+                reg = db.get("fsqlite_blob_refs")
+                if not isinstance(reg, dict) or reg.get("registry_version") != 1:
+                    raise CorruptStoreError("Missing or invalid fsqlite_blob_refs registry")
+                for h in db.get("blob_pointers", []):
+                    if isinstance(h, str):
+                        live_hashes.add(h)
+
+        # Compute reclaimable candidates.
+        reclaim_snaps: list[str] = []
+        for g in range(1, min_protected):
+            m = fs.read_json(f"{store_dir}/commits/{gen_str(g)}.json")
+            spath = f"{store_dir}/snapshots/{m['snapshot']}"
+            if fs.is_file(spath):
+                reclaim_snaps.append(m["snapshot"])
+
+        reclaim_blobs: list[tuple[str, str]] = []
+        if blobs_mode == "cas" and fs.is_dir(f"{store_dir}/blobs/cas"):
+            for shard in fs.listdir(f"{store_dir}/blobs/cas"):
+                if not SHARD_RE.match(shard):
+                    continue
+                shard_dir = f"{store_dir}/blobs/cas/{shard}"
+                if not fs.is_dir(shard_dir):
+                    continue
+                for bname in fs.listdir(shard_dir):
+                    if HEX64_RE.match(bname) and bname not in live_hashes:
+                        reclaim_blobs.append((shard, bname))
+
+        abandoned_lock_tmps = [
+            e
+            for e in fs.listdir(f"{store_dir}/locks")
+            if e.startswith(".tmp-") and fs.is_dir(f"{store_dir}/locks/{e}")
+        ]
+
+        if dry_run:
+            out: Outcome = Ack(
+                version=head,
+                value={
+                    "dry_run": True,
+                    "reclaim_snaps": reclaim_snaps,
+                    "reclaim_blobs": [b for _, b in reclaim_blobs],
+                    "abandoned_lock_tmps": abandoned_lock_tmps,
+                },
+            )
+            fs.record_ack(actor, "GC", out)
+            return out
+
+        # Destructive sweep (quiescent=True, dry_run=False).
+        fs.ensure_dir(f"{store_dir}/snapshots/.trash", actor=actor)
+        for sname in reclaim_snaps:
+            src = f"{store_dir}/snapshots/{sname}"
+            trashed = f"{store_dir}/snapshots/.trash/{sname}"
+            fs.rename(src, trashed, actor=actor)
+            fs.sync_dir(f"{store_dir}/snapshots", actor=actor)
+            fs.unlink(trashed, actor=actor)
+            fs.sync_dir(f"{store_dir}/snapshots/.trash", actor=actor)
+
+        if blobs_mode == "cas":
+            fs.ensure_dir(f"{store_dir}/blobs/.trash", actor=actor)
+            for shard, bname in reclaim_blobs:
+                src = f"{store_dir}/blobs/cas/{shard}/{bname}"
+                trashed = f"{store_dir}/blobs/.trash/{bname}-{actor}"
+                fs.rename(src, trashed, actor=actor)
+                fs.sync_dir(f"{store_dir}/blobs/cas/{shard}", actor=actor)
+                fs.unlink(trashed, actor=actor)
+                fs.sync_dir(f"{store_dir}/blobs/.trash", actor=actor)
+            for e in fs.listdir(f"{store_dir}/blobs"):
+                if e.startswith(".tmp-") and fs.is_file(f"{store_dir}/blobs/{e}"):
+                    fs.unlink(f"{store_dir}/blobs/{e}", actor=actor)
+            fs.sync_dir(f"{store_dir}/blobs", actor=actor)
+
+        # Clean abandoned locks/.tmp-<token>/ safely (unlink owner file + rmdir + sync_dir).
+        for tmp_name in abandoned_lock_tmps:
+            tdir = f"{store_dir}/locks/{tmp_name}"
+            for child in fs.listdir(tdir):
+                fs.unlink(f"{tdir}/{child}", actor=actor)
+            fs.rmdir(tdir, actor=actor)
+        if abandoned_lock_tmps:
+            fs.sync_dir(f"{store_dir}/locks", actor=actor)
+
+        out = Ack(
+            version=head,
+            value={
+                "dry_run": False,
+                "reclaimed_snaps": reclaim_snaps,
+                "reclaimed_blobs": [b for _, b in reclaim_blobs],
+                "cleaned_lock_tmps": abandoned_lock_tmps,
+            },
+        )
+        fs.record_ack(actor, "GC", out)
+        return out
+    except CorruptStoreError as err:
+        out = ErrorOutcome(err.code, "CorruptStoreError", str(err))
+        fs.record_ack(actor, "GC", out)
+        return out
+    except IoError as err:
+        out = ErrorOutcome(err.code, "IoError", str(err))
+        fs.record_ack(actor, "GC", out)
+        return out
+    finally:
+        lock.release()
+
+
+def assert_cas_pointers_durable_across_crashes(
+    fs: CrashableFS,
+    *,
+    store_dir: str = "/store",
+    expected_blobs: dict[str, bytes] | None = None,
+    allow_reclaimed_historical: bool = False,
+) -> int:
+    """Verify every committed SQLite blob pointer resolves to durable bytes matching H."""
+    variants = fs.crash_variants()
+    for variant in variants:
+        head, _ = assert_snapshot_store_invariants(
+            variant,
+            store_dir=store_dir,
+            allow_reclaimed_historical=allow_reclaimed_historical,
+        )
+        desc = variant.read_json(f"{store_dir}/fsqlite.json")
+        # Check every present snapshot (including HEAD).
+        for g in range(1, head + 1):
+            m = variant.read_json(f"{store_dir}/commits/{gen_str(g)}.json")
+            spath = f"{store_dir}/snapshots/{m['snapshot']}"
+            if not variant.is_file(spath):
+                continue
+            db = decode_db(variant.read_file(spath))
+            for h in db.get("blob_pointers", []):
+                bpath = f"{store_dir}/blobs/cas/{h[:2]}/{h}"
+                if not variant.is_file(bpath):
+                    raise AssertionError(
+                        f"Dangling CAS blob pointer after crash: gen={g}, hash={h}"
+                    )
+                raw = variant.read_file(bpath)
+                if sha256_hex(raw) != h:
+                    raise AssertionError(
+                        f"Corrupt CAS blob bytes after crash: gen={g}, hash={h}, got={sha256_hex(raw)}"
+                    )
+                if expected_blobs is not None and h in expected_blobs and raw != expected_blobs[h]:
+                    raise AssertionError(f"CAS blob payload mismatch for {h}")
+    return len(variants)

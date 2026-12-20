@@ -1,0 +1,377 @@
+{
+  "format_version": "f2.0",
+  "schema_version": 1,
+  "spec_reference": "docs/format-spec.md#conformance-requirements",
+  "description": "Structured catalog of all normative conformance categories and black-box verification schedules from docs/format-spec.md covering A1-A18, A20-A23, A26-A27, B1-B8, C1-C17, and D1-D8.",
+  "categories": [
+    {
+      "number": 1,
+      "name": "Strict JSON, recognition, and error taxonomy"
+    },
+    {
+      "number": 2,
+      "name": "Structural vs. deep verification"
+    },
+    {
+      "number": 3,
+      "name": "OS error propagation (EACCES) and Apple durability"
+    },
+    {
+      "number": 4,
+      "name": "Mount topology, persistence, and cache relocation"
+    },
+    {
+      "number": 5,
+      "name": "Initialization ownership, init.intent.json, and crash matrix"
+    },
+    {
+      "number": 6,
+      "name": "wal version guard, guarded Tx/ReadTx, threading, and fork()"
+    },
+    {
+      "number": 7,
+      "name": "wal guest reads, VACUUM state, compaction, and seal()"
+    },
+    {
+      "number": 8,
+      "name": "snapshot irrevocable publication, base checksum, and EEXIST reconciliation"
+    },
+    {
+      "number": 9,
+      "name": "snapshot local staging, shared mounts, and quiescent-only GC"
+    },
+    {
+      "number": 10,
+      "name": "inbox/ coalescing"
+    },
+    {
+      "number": 11,
+      "name": "DirLock safety and cross-language wire identity"
+    },
+    {
+      "number": 12,
+      "name": "CasBlobs durability, quiescent GC, and ProjectionManifest"
+    },
+    {
+      "number": 13,
+      "name": "Cross-language round-trips"
+    }
+  ],
+  "schedules": [
+    {
+      "schedule_id": "S01-strict-json-and-recognition",
+      "category_number": 1,
+      "category": "Strict JSON, recognition, and error taxonomy",
+      "phase": "Phase 1 / Phase 2A",
+      "spec_refs": [
+        "A23",
+        "B7",
+        "C14",
+        "D7"
+      ],
+      "scenario": "Execute strict JSON raw-byte fixtures (duplicate format keys, decimal/exponent/string/boolean app_id, unknown f2.0 keys, UTF-8 BOM, >64 KiB, wrong formats f1.0/f3.0, truncated/array JSON), all 6 recognition states, symlinked store directories resolved via stat(<dir>), leftover init.intent.json alongside valid fsqlite.json, normalized CLI --json envelopes across exits 0-4 with explicit null for unavailable fields, and mount-only fsinspect on empty directories and non-existent child paths.",
+      "assertions": [
+        "Duplicate format key classifies as invalid (exit 4, INVALID_DESCRIPTOR) before format dispatch.",
+        "Non-integer numeric tokens (1179865420.0, 1.17986542e9), string/boolean app_id, unknown f2.0 keys, UTF-8 BOM, symlinked fsqlite.json, and >65536-byte files classify as invalid (exit 4).",
+        "Valid duplicate-free JSON object with format != f2.0 classifies immediately as unsupported (exit 4, UNSUPPORTED_FORMAT, details.format).",
+        "All store CLI commands emit every required top-level key and all 6 checks keys with explicit null across exits 0-4.",
+        "fsqlite fsinspect <path> --json exits 0 with zero writes and store: null on empty directories and missing child paths."
+      ],
+      "title": "1. Strict JSON, recognition, and error taxonomy",
+      "description": "Execute strict JSON raw-byte fixtures (duplicate format keys, decimal/exponent/string/boolean app_id, unknown f2.0 keys, UTF-8 BOM, >64 KiB, wrong formats f1.0/f3.0, truncated/array JSON), all 6 recognition states, symlinked store directories resolved via stat(<dir>), leftover init.intent.json alongside valid fsqlite.json, normalized CLI --json envelopes across exits 0-4 with explicit null for unavailable fields, and mount-only fsinspect on empty directories and non-existent child paths."
+    },
+    {
+      "schedule_id": "S02-structural-vs-deep-verification",
+      "category_number": 2,
+      "category": "Structural vs. deep verification",
+      "phase": "Phase 2A / Phase 2B",
+      "spec_refs": [
+        "A22",
+        "B6",
+        "C11",
+        "C13",
+        "C14",
+        "C17",
+        "D6"
+      ],
+      "scenario": "Verify structural recognize()/open()/info vs deep validate(deep=..., blobs=...) across all four (deep, blobs) combinations, O(1) bytes-read scaling on 1 MiB vs 100 MiB stores, pre-SQLite mount and SQLite >= 3.51.3 gates on wal (header-only diagnostic reporting on info/doctor, fail-closed on open/validate), 100% read-only snapshot recognition/validation, mandatory fsqlite_blob_refs validation under --deep even without --blobs, gap-free commits/1..H verification, missing HEAD vs legally reclaimed historical snapshots, OS/SQLITE_IOERR separation from corrupt, and distinct foreign_key_violations reporting.",
+      "assertions": [
+        "Structural mode reports depth=\"structural\", verified_checksums=false, verified_sqlite_integrity=false, explicit null for unevaluated checks, and O(1) bytes read.",
+        "validate --blobs without --deep fails unconditionally with InvalidArgumentError (exit 1); validate --deep --blobs on blobs_mode != \"cas\" fails with InvalidArgumentError (exit 1).",
+        "validate --deep on blobs_mode == \"cas\" ALWAYS validates fsqlite_blob_refs schema (registry_version == 1) and target table/column existence even without --blobs, failing corrupt (exit 3) if invalid.",
+        "OS and SQLite I/O errors (SQLITE_IOERR, EACCES, EIO, ENOSPC) propagate as IoError (exit 1), NEVER corrupt (exit 3).",
+        "Missing HEAD H is always corrupt (exit 3), gap in commits/1..H is corrupt (exit 3), absent historical snapshot < H with intact receipt is legally reclaimed and reported in present_snapshots/reclaimed_snapshots.",
+        "Caller PRAGMA foreign_key_check violations populate checks.foreign_key_violations without classifying the store as corrupt."
+      ],
+      "title": "2. Structural vs. deep verification",
+      "description": "Verify structural recognize()/open()/info vs deep validate(deep=..., blobs=...) across all four (deep, blobs) combinations, O(1) bytes-read scaling on 1 MiB vs 100 MiB stores, pre-SQLite mount and SQLite >= 3.51.3 gates on wal (header-only diagnostic reporting on info/doctor, fail-closed on open/validate), 100% read-only snapshot recognition/validation, mandatory fsqlite_blob_refs validation under --deep even without --blobs, gap-free commits/1..H verification, missing HEAD vs legally reclaimed historical snapshots, OS/SQLITE_IOERR separation from corrupt, and distinct foreign_key_violations reporting."
+    },
+    {
+      "schedule_id": "S03-os-errors-and-apple-durability",
+      "category_number": 3,
+      "category": "OS error propagation (EACCES) and Apple durability",
+      "phase": "Phase 2A / Phase 3",
+      "spec_refs": [
+        "A17",
+        "B4",
+        "C13"
+      ],
+      "scenario": "Run mode-000 fsqlite.json and mode-000 store directory EACCES probes (gated on non-root permission-bit enforcement), inject Darwin durability barrier errors for both files and directories across F_FULLFSYNC (51) -> F_BARRIERFSYNC (85) -> fsync(2), and run the Phase 3 Node.js libuv fs.fsyncSync EIO-propagation feasibility probe.",
+      "assertions": [
+        "Mode-000 fsqlite.json and unreadable directory propagate IoError (exit 1), never downgrading to not-a-store or invalid.",
+        "On Darwin, Python and Rust fall back F_FULLFSYNC -> F_BARRIERFSYNC (85) -> fsync(2) ONLY on {ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY} for both file and directory fds.",
+        "On Darwin, EIO, ENOSPC, EBADF, EACCES, and EROFS propagate immediately as IoError without fallback.",
+        "Node.js macOS authoritative durability support remains gated on the Phase 3 libuv fsyncSync EIO feasibility verification."
+      ],
+      "title": "3. OS error propagation (EACCES) and Apple durability",
+      "description": "Run mode-000 fsqlite.json and mode-000 store directory EACCES probes (gated on non-root permission-bit enforcement), inject Darwin durability barrier errors for both files and directories across F_FULLFSYNC (51) -> F_BARRIERFSYNC (85) -> fsync(2), and run the Phase 3 Node.js libuv fs.fsyncSync EIO-propagation feasibility probe."
+    },
+    {
+      "schedule_id": "S04-mount-topology-and-relocation",
+      "category_number": 4,
+      "category": "Mount topology, persistence, and cache relocation",
+      "phase": "Phase 2A / Phase 3",
+      "spec_refs": [
+        "A16",
+        "A17",
+        "A21",
+        "B7",
+        "B8",
+        "C12",
+        "C15"
+      ],
+      "scenario": "Test Linux hidden-child over-mount (NFS /mnt shadowing local /mnt/sub), same-mountpoint stacked over-mount with parent_id equal to shadowed mount_id, STATX_MNT_ID (0x00001000) vs STATX_MNT_ID_UNIQUE (0x00004000, strictly statmount(2)), octal-escaped mount points, unverified overlay classified unknown, tmpfs/ramfs cache-only admission, macOS APFS/NFS/FUSE detection (including Node.js cached /sbin/mount), nearest-existing-ancestor realpath relocation hash, FSQLITE_LOCAL_CACHE_ROOT sharing, strict 0700 fstat on O_NOFOLLOW | O_DIRECTORY, fail-closed rejected cache roots, and opt-in allow_private_fallback / allow_memory_fallback.",
+      "assertions": [
+        "Hidden local child under NFS over-mount and stacked same-mountpoint over-mount both resolve to nfs4, never local ext4/xfs.",
+        "STATX_MNT_ID_UNIQUE is never joined against field 1 of /proc/self/mountinfo.",
+        "tmpfs/ramfs (local_locks=true, persistent=false) are admitted ONLY for durability=\"cache\" and refused with NonLocalMountError for durability=\"authoritative\" on BOTH wal and snapshot.",
+        "Unverified overlay classifies as unknown (local_locks=false, persistent=false) and fails closed.",
+        "All shared cache roots failing 0700/uid verification fail closed with NonLocalMountError by default; allow_private_fallback=True reports sharing_scope=\"process-private-disk\" (never \"shared-local\"); allow_memory_fallback=True reports effective_path=\":memory:\" and sharing_scope=\"process-memory\"."
+      ],
+      "title": "4. Mount topology, persistence, and cache relocation",
+      "description": "Test Linux hidden-child over-mount (NFS /mnt shadowing local /mnt/sub), same-mountpoint stacked over-mount with parent_id equal to shadowed mount_id, STATX_MNT_ID (0x00001000) vs STATX_MNT_ID_UNIQUE (0x00004000, strictly statmount(2)), octal-escaped mount points, unverified overlay classified unknown, tmpfs/ramfs cache-only admission, macOS APFS/NFS/FUSE detection (including Node.js cached /sbin/mount), nearest-existing-ancestor realpath relocation hash, FSQLITE_LOCAL_CACHE_ROOT sharing, strict 0700 fstat on O_NOFOLLOW | O_DIRECTORY, fail-closed rejected cache roots, and opt-in allow_private_fallback / allow_memory_fallback."
+    },
+    {
+      "schedule_id": "S05-init-ownership-intent-and-crash-matrix",
+      "category_number": 5,
+      "category": "Initialization ownership, init.intent.json, and crash matrix",
+      "phase": "Phase 2A / Phase 2B",
+      "spec_refs": [
+        "A11",
+        "B2",
+        "B5",
+        "C4",
+        "D1",
+        "D2"
+      ],
+      "scenario": "Simulate sequential double-initializer crashes across locks/init.lock/ reclaims verifying immutable create-only init.intent.json persistence, post-lock fsqlite.json re-check, compatible resume vs conflicting option refusal (StoreConfigConflictError / StoreAlreadyExistsError), snapshot recovery on both sides of generation-1 link (absent vs present commits/000000000001.json), generation-1 EEXIST and lost-reply reconciliation parsing receipt FIRST (own win, proven foreign win, ambiguous/unreadable -> CommitOutcomeUnknownError), pre-creation and sync_dir of blobs/ subtrees, and concurrent open_or_create() adoption sync_dir barriers.",
+      "assertions": [
+        "init.intent.json is created create-only independent of locks/init.lock/, survives two sequential crashes across lock reclaims, and is unlinked (+ sync_dir) ONLY AFTER fsqlite.json is linked and durably synced.",
+        "Conflicting options on open_or_create() against init.intent.json or fsqlite.json fail closed with StoreConfigConflictError without mutating or deleting any files.",
+        "Generation-1 EEXIST / lost-reply parses commits/000000000001.json FIRST: own win preserves snapshot and finishes sync_dir; proven foreign win unlinks only own distinct snapshot; unreadable/ambiguous preserves all files and raises CommitOutcomeUnknownError.",
+        "Present generation-1 adoption and concurrent open_or_create() seeing fsqlite.json unconditionally verify baseline and run sync_dir(snapshots/) + sync_dir(commits/) + sync_dir(<store_dir>) before returning success.",
+        "Resuming a racing loser after the winner has accepted writes never overwrites or corrupts winner data."
+      ],
+      "title": "5. Initialization ownership, init.intent.json, and crash matrix",
+      "description": "Simulate sequential double-initializer crashes across locks/init.lock/ reclaims verifying immutable create-only init.intent.json persistence, post-lock fsqlite.json re-check, compatible resume vs conflicting option refusal (StoreConfigConflictError / StoreAlreadyExistsError), snapshot recovery on both sides of generation-1 link (absent vs present commits/000000000001.json), generation-1 EEXIST and lost-reply reconciliation parsing receipt FIRST (own win, proven foreign win, ambiguous/unreadable -> CommitOutcomeUnknownError), pre-creation and sync_dir of blobs/ subtrees, and concurrent open_or_create() adoption sync_dir barriers."
+    },
+    {
+      "schedule_id": "S06-wal-version-tx-guards-threading-fork",
+      "category_number": 6,
+      "category": "wal version guard, guarded Tx/ReadTx, threading, and fork()",
+      "phase": "Phase 2A",
+      "spec_refs": [
+        "A12",
+        "A13",
+        "A14",
+        "A26",
+        "B6",
+        "B8",
+        "C3",
+        "C8",
+        "C9"
+      ],
+      "scenario": "Verify linked SQLite < 3.51.3 rejection (UnsupportedSqliteVersionError) against actual linked libsqlite3; guarded Tx pre-statement and post-callback !sqlite3_get_autocommit checks with caught INSERT OR ROLLBACK and RAISE(ROLLBACK) triggers; read(fn) ReadTx enforcing PRAGMA query_only = ON / mode=ro; single-invocation write(fn) vs opt-in write_retryable(fn) under post-callback conflicts and SQLITE_LOCKED; per-tx PRAGMA user_version <= handle.schema_version ceiling across live v1 handle through v2 migration; whole-callback thread ownership; raw-FD close-drops-lock protection; and fork() during active parent transaction invoking both inherited handles and every path-based entry point.",
+      "assertions": [
+        "Linked SQLite < 3.51.3 without attested backport fails closed with UnsupportedSqliteVersionError without opening data.sqlite in SQLite.",
+        "Caught INSERT OR ROLLBACK or RAISE(ROLLBACK) inside write() invalidates Tx immediately, raises TransactionAbortedError on subsequent SQL or callback return, skips revision bump/COMMIT, and leaves zero committed changes.",
+        "DML or DDL inside read(fn) ReadTx raises ReadOnlyTransactionError leaving database rows and (epoch, revision) unchanged.",
+        "Single-invocation write(fn) runs fn at most once and raises WriteConflictError on post-callback conflict; write_retryable(fn) retries only WriteConflictError and NEVER retries SQLITE_LOCKED, NewerSchemaError, or TransactionAbortedError.",
+        "Live v1 handle raises NewerSchemaError before entering callback on both reads and writes after another process migrates user_version to 2.",
+        "Forked child checks registry creator_pid == os.getpid() BEFORE acquiring any mutex or touching SQLite and fails immediately with HandleOwnershipError on inherited handles and every path-based entry point."
+      ],
+      "title": "6. wal version guard, guarded Tx/ReadTx, threading, and fork()",
+      "description": "Verify linked SQLite < 3.51.3 rejection (UnsupportedSqliteVersionError) against actual linked libsqlite3; guarded Tx pre-statement and post-callback !sqlite3_get_autocommit checks with caught INSERT OR ROLLBACK and RAISE(ROLLBACK) triggers; read(fn) ReadTx enforcing PRAGMA query_only = ON / mode=ro; single-invocation write(fn) vs opt-in write_retryable(fn) under post-callback conflicts and SQLITE_LOCKED; per-tx PRAGMA user_version <= handle.schema_version ceiling across live v1 handle through v2 migration; whole-callback thread ownership; raw-FD close-drops-lock protection; and fork() during active parent transaction invoking both inherited handles and every path-based entry point."
+    },
+    {
+      "schedule_id": "S07-wal-guest-reads-vacuum-compact-seal",
+      "category_number": 7,
+      "category": "wal guest reads, VACUUM state, compaction, and seal()",
+      "phase": "Phase 2A",
+      "spec_refs": [
+        "A3",
+        "A10",
+        "A15",
+        "A20",
+        "B7",
+        "C7"
+      ],
+      "scenario": "Run live read_only_guest() under (a) empty -wal + concurrent atomic two-table (0,0)->(1,1) commit + TRUNCATE checkpoint and (b) active -wal + concurrent checkpoint; grow WAL past 64 MiB soft target under a pinned reader and run compact(vacuum=False); release reader and run compact(vacuum=True) plus mid-VACUUM crash leaving vacuum_state=1; verify cached_projection single-tx vacuum-invariant columns and bypass while vacuum_state != 0; verify seal(dest) safety checks, 0600-in-0700 staging, and export_scope/has_external_blobs.",
+      "assertions": [
+        "read_only_guest() never opens live wal data.sqlite with immutable=1 and observes only committed pairs or fails closed with GuestReadRequiresExportError.",
+        "compact(vacuum=False) executes PRAGMA optimize BEFORE PRAGMA wal_checkpoint(TRUNCATE) and reports (busy, log, checkpointed) and checkpoint_complete honestly.",
+        "compact(vacuum=True) sets vacuum_state=1 + pre-VACUUM epoch rotation before VACUUM, resets vacuum_state=0 + post-VACUUM epoch rotation after VACUUM, and runs a second TRUNCATE checkpoint.",
+        "While vacuum_state != 0 (including after mid-VACUUM crash), cached_projection bypasses cache fills and reuse completely; projections never rely on implicit rowid/_rowid_/oid.",
+        "seal(dest) fails closed on existing, inside-store, symlink-into-store, and root-ancestor destinations, stages 0600 inside 0700, and reports export_scope=\"database-only\" and has_external_blobs=(blobs_mode==\"cas\")."
+      ],
+      "title": "7. wal guest reads, VACUUM state, compaction, and seal()",
+      "description": "Run live read_only_guest() under (a) empty -wal + concurrent atomic two-table (0,0)->(1,1) commit + TRUNCATE checkpoint and (b) active -wal + concurrent checkpoint; grow WAL past 64 MiB soft target under a pinned reader and run compact(vacuum=False); release reader and run compact(vacuum=True) plus mid-VACUUM crash leaving vacuum_state=1; verify cached_projection single-tx vacuum-invariant columns and bypass while vacuum_state != 0; verify seal(dest) safety checks, 0600-in-0700 staging, and export_scope/has_external_blobs."
+    },
+    {
+      "schedule_id": "S08-snapshot-irrevocable-cas-and-base-checksum",
+      "category_number": 8,
+      "category": "snapshot irrevocable publication, base checksum, and EEXIST reconciliation",
+      "phase": "Phase 2B",
+      "spec_refs": [
+        "A1",
+        "A2",
+        "A13",
+        "C3",
+        "C5",
+        "C9",
+        "C17"
+      ],
+      "scenario": "Test unmodified private local base-copy SHA-256 verification (including reflinks) with injected same-size single-byte base alteration; guarded Tx and ReadTx on snapshot; irrevocable-win interleaving (Writer A links gen 43 and pauses before post-link check while Writer B commits gen 44, then Writer A resumes); zombie ABA attempt against permanent gap-free commits/1..H; injected lost-reply EEXIST (own attempt_id vs foreign attempt_id vs unreadable destination) and post-link sync_dir failure; and schema_version ceiling plus manifest/DB user_version agreement across retries.",
+      "assertions": [
+        "Same-size single-byte alteration in base snapshot fails immediately with CorruptStoreError (exit 3) with zero callback invocations and zero publication.",
+        "Guarded Tx raises TransactionAbortedError with zero publication on caught OR ROLLBACK / RAISE(ROLLBACK); ReadTx raises ReadOnlyTransactionError on DML/DDL.",
+        "Superseded winning writer A finishes sync_dir(commits/) and returns committed generation 43 without deleting gen 43 or replaying; final state preserves both commits (counter == 2).",
+        "Zombie writer attempting link into already-occupied slot K < H hits EEXIST against permanent gap-free commits/1..H and reconciles cleanly.",
+        "Post-link sync_dir failure or unreadable/ambiguous EEXIST target preserves ALL files and raises CommitOutcomeUnknownError carrying attempt_id and version in details."
+      ],
+      "title": "8. snapshot irrevocable publication, base checksum, and EEXIST reconciliation",
+      "description": "Test unmodified private local base-copy SHA-256 verification (including reflinks) with injected same-size single-byte base alteration; guarded Tx and ReadTx on snapshot; irrevocable-win interleaving (Writer A links gen 43 and pauses before post-link check while Writer B commits gen 44, then Writer A resumes); zombie ABA attempt against permanent gap-free commits/1..H; injected lost-reply EEXIST (own attempt_id vs foreign attempt_id vs unreadable destination) and post-link sync_dir failure; and schema_version ceiling plus manifest/DB user_version agreement across retries."
+    },
+    {
+      "schedule_id": "S09-snapshot-local-staging-shared-mounts-quiescent-gc",
+      "category_number": 9,
+      "category": "snapshot local staging, shared mounts, and quiescent-only GC",
+      "phase": "Phase 2B",
+      "spec_refs": [
+        "A7",
+        "A8",
+        "A9",
+        "B1",
+        "C1",
+        "C5",
+        "C6",
+        "C11",
+        "C17",
+        "D3",
+        "D4",
+        "D5"
+      ],
+      "scenario": "Verify zero shared-mount SQLite lock calls during mutable snapshot staging, 100% read-only snapshot reads (zero writes to reserved leases/ or locks/), fail-closed on link(2) EOPNOTSUPP, opt-in two-host NFSv4.1 coherence qualification (gap-free commits/1..H forward probing, stale empty readdir probing commits/000000000001.json, negative-lookup revalidation for read_latest() vs read()), and quiescent-only snapshot GC (bare gc() dry-run default, QuiescenceRequiredError without --quiescent, sync_dir(commits/)+sync_dir(snapshots/) and HEAD/protected checksum verification before deleting < H, final-name orphan cleanup, abandoned locks/.tmp-* cleanup via unlink+rmdir+sync_dir).",
+      "assertions": [
+        "Mutable SQLite transactions run strictly on verified local private staging storage with zero shared-mount lock-manager calls; link(2) EOPNOTSUPP fails closed with IoError without rename fallback.",
+        "read(), read_latest(), recognize(), info, validate(), and seal() create zero files in leases/ or locks/.",
+        "Online concurrent destructive snapshot GC (including prior B1 lease/grace design) is explicitly deferred out of f2.0; leases/ remains reserved.",
+        "Bare gc() defaults to dry_run=True, quiescent=False (zero deletions); gc(dry_run=False, quiescent=False) raises QuiescenceRequiredError (exit 1) with zero deletions.",
+        "gc(dry_run=False, quiescent=True) runs sync_dir(commits/) + sync_dir(snapshots/) and verifies HEAD H and every protected snapshot SHA-256 + quick_check BEFORE deleting any historical snapshot < H (protecting retain=1 against unsynced HEAD), keeps commits/1..H permanently intact, and removes abandoned locks/.tmp-<token>/ via unlink(owner)+rmdir+sync_dir(locks/)."
+      ],
+      "title": "9. snapshot local staging, shared mounts, and quiescent-only GC",
+      "description": "Verify zero shared-mount SQLite lock calls during mutable snapshot staging, 100% read-only snapshot reads (zero writes to reserved leases/ or locks/), fail-closed on link(2) EOPNOTSUPP, opt-in two-host NFSv4.1 coherence qualification (gap-free commits/1..H forward probing, stale empty readdir probing commits/000000000001.json, negative-lookup revalidation for read_latest() vs read()), and quiescent-only snapshot GC (bare gc() dry-run default, QuiescenceRequiredError without --quiescent, sync_dir(commits/)+sync_dir(snapshots/) and HEAD/protected checksum verification before deleting < H, final-name orphan cleanup, abandoned locks/.tmp-* cleanup via unlink+rmdir+sync_dir)."
+    },
+    {
+      "schedule_id": "S10-inbox-coalescing-and-crash-cuts",
+      "category_number": 10,
+      "category": "inbox/ coalescing",
+      "phase": "Phase 2B",
+      "spec_refs": [
+        "C1"
+      ],
+      "scenario": "Run concurrent producers appending ULID-named inbox envelopes (<= 1 MiB, O_NOFOLLOW, id == filename stem), malformed envelope fail-closed and explicit quarantine modes, batch limits, and all three C1 crash cuts: (1) post-commit unlink requiring sync_dir(commits/) before unlinking inbox files + sync_dir(inbox/), (2) fast-path already-applied unlink requiring sync_dir(commits/) before unlinking + sync_dir(inbox/), and (3) fsqlite_inbox_applied pruning requiring observed absence + sync_dir(inbox/) completed strictly before a later pruning commit + bounded replay window.",
+      "assertions": [
+        "Envelopes > 1 MiB, symlinked, malformed, or mismatching id vs filename fail closed by default (or atomically move to inbox/.quarantine/ only when quarantine mode is explicitly enabled).",
+        "Both post-commit unlink and fast-path already-applied unlink execute sync_dir(commits/) BEFORE unlinking any inbox/*.json file, preserve all inbox files on any error, and execute sync_dir(inbox/) on every cleanup path.",
+        "fsqlite_inbox_applied rows are retained by default and pruned ONLY after confirmed absence + sync_dir(inbox/) strictly preceding the pruning commit + expiry past the replay window.",
+        "Zero accepted events are lost and zero applied events are double-applied across all injected crash cuts."
+      ],
+      "title": "10. inbox/ coalescing",
+      "description": "Run concurrent producers appending ULID-named inbox envelopes (<= 1 MiB, O_NOFOLLOW, id == filename stem), malformed envelope fail-closed and explicit quarantine modes, batch limits, and all three C1 crash cuts: (1) post-commit unlink requiring sync_dir(commits/) before unlinking inbox files + sync_dir(inbox/), (2) fast-path already-applied unlink requiring sync_dir(commits/) before unlinking + sync_dir(inbox/), and (3) fsqlite_inbox_applied pruning requiring observed absence + sync_dir(inbox/) completed strictly before a later pruning commit + bounded replay window."
+    },
+    {
+      "schedule_id": "S11-dirlock-safety-and-wire-identity",
+      "category_number": 11,
+      "category": "DirLock safety and cross-language wire identity",
+      "phase": "Phase 2A",
+      "spec_refs": [
+        "A4",
+        "A18",
+        "B3",
+        "B8",
+        "C10",
+        "D5"
+      ],
+      "scenario": "Exercise multi-process DirLock mutual exclusion via atomic non-empty rename(locks/.tmp-<token>, locks/<name>.lock), inject one-shot sync_dir(locks/) failure after rename() verifying token-scoped reconciliation, run delayed double-reclaim race and suspended holder past TTL, verify paused waiter locks/.tmp-<token>/ stays untouched online and is swept strictly under quiescent=True, verify B3 boot_id != local_boot_id gating on local_locks=true vs local_locks=false, verify shared wire vectors (Darwin nonzero-subsecond microseconds, Linux /proc/<pid>/stat after last ')', pid_namespace, EPERM alive, null/incomparable fallback, fs_now_ms TTL boundary), and test live foreign-runtime contention before PID reuse.",
+      "assertions": [
+        "One-shot sync_dir(locks/) failure after rename() executes token-scoped unlink(owner-<token>.json) + rmdir before propagating IoError, allowing another contender to acquire while the original process remains alive.",
+        "Delayed second reclaimer calling unlink(owner-<stale_token>.json) cannot disturb a fresh owner-<fresh_token>.json; stale holder release after TTL reclaim leaves successor intact.",
+        "Waiter staging directory locks/.tmp-<token>/ is never deleted online by contenders and is swept only under gc(dry_run=False, quiescent=True) via unlink+rmdir+sync_dir.",
+        "owner.boot_id != local_boot_id with matching host instant-reclaims ONLY when local_locks == true and falls back to fs_now_ms - mtime_ms > ttl_ms when local_locks == false.",
+        "EPERM on kill(pid, 0) is treated as ALIVE; null or incomparable identity fields fall back to fs_now_ms TTL expiry."
+      ],
+      "title": "11. DirLock safety and cross-language wire identity",
+      "description": "Exercise multi-process DirLock mutual exclusion via atomic non-empty rename(locks/.tmp-<token>, locks/<name>.lock), inject one-shot sync_dir(locks/) failure after rename() verifying token-scoped reconciliation, run delayed double-reclaim race and suspended holder past TTL, verify paused waiter locks/.tmp-<token>/ stays untouched online and is swept strictly under quiescent=True, verify B3 boot_id != local_boot_id gating on local_locks=true vs local_locks=false, verify shared wire vectors (Darwin nonzero-subsecond microseconds, Linux /proc/<pid>/stat after last ')', pid_namespace, EPERM alive, null/incomparable fallback, fs_now_ms TTL boundary), and test live foreign-runtime contention before PID reuse."
+    },
+    {
+      "schedule_id": "S12-casblobs-quiescent-gc-and-projection-manifest",
+      "category_number": 12,
+      "category": "CasBlobs durability, quiescent GC, and ProjectionManifest",
+      "phase": "Phase 2B",
+      "spec_refs": [
+        "A5",
+        "A6",
+        "A10",
+        "A27",
+        "B5",
+        "C2",
+        "C5",
+        "C16",
+        "D8"
+      ],
+      "scenario": "Run crash model pausing W1 after link(H) before sync_dir(shard) and sync_dir(blobs/cas) while W2 hits EEXIST verifying dual-path verification and sync before pointer commit; verify blobs/.tmp-<uuid> retention until Step 3 commit; verify online wal/snapshot CasBlobs GC deferral (QuiescenceRequiredError without --quiescent); verify quiescent GC protected-DB SHA-256 + quick_check + fsqlite_blob_refs validation before marking (aborting with CorruptStoreError and zero deletions on corrupt DB or invalid registry); verify blobs/cas/ vs blobs/cache/ separation and unified blobs/.tmp-* / blobs/.trash/; and verify ProjectionManifest pre/post stat stability retry and persistent racy=1 delayed-scan re-hashing.",
+      "assertions": [
+        "CasBlobs EEXIST dedup verifies regular non-symlink file, exact bytes and SHA-256, sync_file(target), sync_dir(shard), and sync_dir(blobs/cas/) before SQLite pointer commit, retaining blobs/.tmp-<uuid> through Step 3.",
+        "Online CasBlobs GC is explicitly deferred out of f2.0 (C2, D8): gc(dry_run=False, quiescent=False) raises QuiescenceRequiredError on BOTH wal and snapshot.",
+        "Under gc(dry_run=False, quiescent=True), corrupt protected DB or missing/malformed fsqlite_blob_refs aborts with CorruptStoreError and performs zero deletions.",
+        "ProjectionManifest sets racy=1 whenever fs_now_ns - mtime_ns <= 1_000_000_000, unconditionally re-hashes racy==1 rows on delayed scans even after >1s, clears racy=0 only after re-hashing once >1s elapsed, and retries unstable mid-read replacements via pre/post stat checks."
+      ],
+      "title": "12. CasBlobs durability, quiescent GC, and ProjectionManifest",
+      "description": "Run crash model pausing W1 after link(H) before sync_dir(shard) and sync_dir(blobs/cas) while W2 hits EEXIST verifying dual-path verification and sync before pointer commit; verify blobs/.tmp-<uuid> retention until Step 3 commit; verify online wal/snapshot CasBlobs GC deferral (QuiescenceRequiredError without --quiescent); verify quiescent GC protected-DB SHA-256 + quick_check + fsqlite_blob_refs validation before marking (aborting with CorruptStoreError and zero deletions on corrupt DB or invalid registry); verify blobs/cas/ vs blobs/cache/ separation and unified blobs/.tmp-* / blobs/.trash/; and verify ProjectionManifest pre/post stat stability retry and persistent racy=1 delayed-scan re-hashing."
+    },
+    {
+      "schedule_id": "S13-cross-language-round-trips",
+      "category_number": 13,
+      "category": "Cross-language round-trips",
+      "phase": "Phase 3 / Phase 4",
+      "spec_refs": [
+        "A5",
+        "A10",
+        "A18",
+        "A23",
+        "C14",
+        "D6",
+        "D7"
+      ],
+      "scenario": "Execute pairwise and three-way init -> write -> read -> validate (all 4 --deep/--blobs combinations) -> stats -> doctor -> fsinspect -> compact -> gc (--dry-run and --apply --quiescent) -> seal round-trips across Python, TypeScript, and Rust on shared wal, snapshot, DirLock, CasBlobs, and ProjectionManifest store directories.",
+      "assertions": [
+        "All three implementations read and mutate stores created by any other runtime with identical SQLite rows, commit manifests, and blob registries.",
+        "All three CLIs emit identical exit codes (0-4) and structurally identical normalized --json envelopes under schemas/normalization.json across all 8 subcommands.",
+        "Live foreign-runtime DirLock contention respects active cross-language owner-<token>.json locks before dead-PID reclaim."
+      ],
+      "title": "13. Cross-language round-trips",
+      "description": "Execute pairwise and three-way init -> write -> read -> validate (all 4 --deep/--blobs combinations) -> stats -> doctor -> fsinspect -> compact -> gc (--dry-run and --apply --quiescent) -> seal round-trips across Python, TypeScript, and Rust on shared wal, snapshot, DirLock, CasBlobs, and ProjectionManifest store directories."
+    }
+  ]
+}

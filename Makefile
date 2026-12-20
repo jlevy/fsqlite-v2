@@ -11,11 +11,11 @@ CARGO ?= cargo
 FLOWMARK_SPEC ?= flowmark-rs==0.4.0
 
 .PHONY: help check fix test lint typecheck format format-check \
-	docs-format docs-format-check check-docs test-gates check-tbd permission-bits \
+	docs-format docs-format-check check-docs conformance-check test-gates check-tbd permission-bits \
 	python-check python-fix ts-check ts-fix rust-check rust-fix rust-audit
 
 help:
-	@echo "make check              Full handoff gate (docs, gate tests, and all active language suites)"
+	@echo "make check              Full handoff gate (docs, conformance, gate tests, and all active language suites)"
 	@echo "make fix                Auto-format Markdown and apply machine-applicable code fixes"
 	@echo "make test               Run all active language test suites and conformance checks"
 	@echo "make lint               Run linters across all active language packages"
@@ -25,10 +25,11 @@ help:
 	@echo "make docs-format        Auto-format Markdown with pinned $(FLOWMARK_SPEC)"
 	@echo "make docs-format-check  Check Markdown formatting with pinned $(FLOWMARK_SPEC)"
 	@echo "make check-docs         Verify doc links, editorial rules, and guideline footers"
+	@echo "make conformance-check  Validate f2.0 conformance corpus, runner self-tests, and protocol models"
 	@echo "make test-gates         Run unit tests for repository quality gate scripts"
 	@echo "make check-tbd          Verify tbd repository health (tbd doctor)"
 
-check: docs-format-check check-docs test-gates python-check ts-check rust-check
+check: docs-format-check check-docs conformance-check test-gates python-check ts-check rust-check
 
 fix: docs-format python-fix ts-fix rust-fix
 
@@ -36,7 +37,7 @@ format: docs-format
 
 format-check: docs-format-check
 
-test: python-check ts-check rust-check
+test: conformance-check python-check ts-check rust-check
 
 lint: python-check ts-check rust-check
 
@@ -50,6 +51,11 @@ docs-format-check:
 
 check-docs:
 	$(PYTHON) scripts/check_docs.py
+
+conformance-check:
+	@set -e; \
+	$(PYTHON) conformance/runner.py --self-check \
+	&& $(PYTHON) -m unittest discover -s conformance -p 'test_*.py' -v
 
 test-gates:
 	$(PYTHON) -m unittest discover -s scripts -p 'test_*.py' -v

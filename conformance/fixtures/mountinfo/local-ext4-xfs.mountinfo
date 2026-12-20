@@ -1,0 +1,3 @@
+29 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro
+701 29 259:3 / /srv/data rw,relatime shared:2 - xfs /dev/nvme0n1p3 rw,attr2,inode64,noquota
+702 29 0:39 / /srv/btrfs rw,relatime shared:3 - btrfs /dev/nvme0n1p4 rw,ssd,space_cache=v2

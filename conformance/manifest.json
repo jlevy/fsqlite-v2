@@ -1,0 +1,68 @@
+{
+  "format_version": "f2.0",
+  "schema_version": 1,
+  "spec_reference": "docs/format-spec.md",
+  "description": "Language-neutral f2.0 conformance schemas, raw-byte fixtures, and schedule catalog shared by Python, TypeScript, and Rust implementations.",
+  "schemas": {
+    "error_taxonomy": {
+      "path": "schemas/error-taxonomy.json",
+      "description": "Canonical error taxonomy, exit codes (0-4), recognition states, and required error.details contracts."
+    },
+    "cli_envelopes": {
+      "path": "schemas/cli-envelopes.json",
+      "description": "Normalized --json result and error envelopes for info, validate, fsinspect, stats, doctor, compact, gc, and seal across exits 0-4."
+    },
+    "normalization": {
+      "path": "schemas/normalization.json",
+      "description": "Deterministic golden-comparison validation and normalization rules for nondeterministic runtime fields."
+    }
+  },
+  "fixtures": {
+    "strict_json": {
+      "path": "fixtures/strict-json/cases.json",
+      "kind": "raw-byte-files",
+      "description": "Raw-byte fsqlite.json fixtures testing duplicate keys, exact integer tokens, unknown fields, UTF-8 BOM, 64 KiB cap, format dispatch, and malformed JSON."
+    },
+    "recognition": {
+      "path": "fixtures/recognition/cases.json",
+      "kind": "directory-recipes",
+      "description": "Declarative directory-setup recipes covering all 6 recognition states across structural/deep checks plus non-root EACCES permission probes."
+    },
+    "mountinfo": {
+      "path": "fixtures/mountinfo/cases.json",
+      "kind": "raw-mountinfo-files",
+      "description": "Linux /proc/self/mountinfo fixtures testing hidden-child over-mounts, same-mountpoint stacked over-mounts, STATX_MNT_ID vs STATX_MNT_ID_UNIQUE, octal escapes, tmpfs persistence, unverified overlay, NFSv4, and local disks."
+    },
+    "dirlock": {
+      "path": "fixtures/dirlock/cases.json",
+      "kind": "wire-vectors-and-decisions",
+      "description": "Cross-language DirLock owner-<token>.json wire vectors, Darwin nonzero-subsecond microseconds, Linux /proc/<pid>/stat parsing, B3 boot_id local_locks gating, EPERM alive, null/incomparable fallback, and fs_now_ms TTL expiry."
+    },
+    "schedules": {
+      "path": "fixtures/schedules/schedules.json",
+      "kind": "conformance-schedules",
+      "description": "Structured catalog of all normative conformance categories and schedules covering A1-A18, A20-A23, A26-A27, B1-B8, C1-C17, and D1-D8."
+    }
+  },
+  "cli_adapter_contract": {
+    "flag": "--cli",
+    "json_flag": "--json",
+    "subcommands": [
+      "info",
+      "validate",
+      "stats",
+      "doctor",
+      "fsinspect",
+      "compact",
+      "gc",
+      "seal"
+    ],
+    "exit_codes": {
+      "0": "healthy or command success",
+      "1": "operational, admission, concurrency, lock, quiescence, transaction, schema, I/O, or CLI argument error",
+      "2": "in-flight store initialization or orphaned baseline without fsqlite.json",
+      "3": "corrupt store",
+      "4": "not-a-store, invalid descriptor, or unsupported format"
+    }
+  }
+}
