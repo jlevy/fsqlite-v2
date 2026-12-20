@@ -45,23 +45,28 @@ measured** and validated against the shared conformance suite (`conformance/`).
   - **`wal` (default on verified local persistent disk):** Hardened SQLite WAL
     (requiring patched SQLite `>= 3.51.3` by default, `BEGIN IMMEDIATE`,
     single-invocation `write()` with opt-in `write_retryable()`, guarded `Tx` rejecting
-    post-rollback statements with `TransactionAbortedError`, read-only `ReadTx`
-    (`PRAGMA query_only = ON`, `ReadOnlyTransactionError`), `busy_timeout`, per-process
-    connection registry with path-level post-`fork()` rejection
-    (`HandleOwnershipError`), vacuum-safe `(epoch, revision, vacuum_state)` warm-cache
-    hooks, `compact(vacuum=False)`, SQLite-coordinated `read_only_guest()`, and atomic
-    database-only `seal()`). Targets zero external `flock`, sub-millisecond reads, ~1 to
-    5 ms multi-server writes (design targets until measured), and automatic crash
-    recovery after `os._exit()` or `SIGKILL`.
+    post-rollback statements with `TransactionAbortedError` while forbidding `END`, raw
+    DB handles, and Python `executescript()`, guarded read-only `ReadTx`
+    (`PRAGMA query_only = ON`, `ReadOnlyTransactionError`, and permanent invalidation on
+    automatic SQLite rollback), `busy_timeout`, per-process connection registry with
+    path-level post-`fork()` rejection (`HandleOwnershipError`), vacuum-safe
+    `(epoch, revision, vacuum_state)` warm-cache hooks, `compact(vacuum=False)`,
+    SQLite-coordinated `read_only_guest()`, and atomic database-only `seal()`). Targets
+    zero external `flock`, sub-millisecond reads, ~1 to 5 ms multi-server writes (design
+    targets until measured), and automatic crash recovery after `os._exit()` or
+    `SIGKILL`.
   - **`snapshot` (for qualified shared mounts or immutable versioned exports):**
     Lock-free atomic compare-and-swap publication via irrevocable no-replace `link(2)`
     on permanent gap-free commit manifests (`commits/1..H` ->
     `snapshots/<N>-<uuid>.sqlite`) using local private SQLite staging with base-copy
-    SHA-256 verification before mutation, 100% read-only reads (no lease files written
-    during reads; `leases/` reserved for future online GC), explicit `quiescent=True`
-    destructive GC (with online concurrent destructive GC deferred out of `f2.0`),
-    reflink support on local filesystems, and an optional append-only `inbox/` for
-    bursty multi-writer batching with durable-receipt-before-unlink cleanup.
+    SHA-256 verification before mutation and publication gated on recorded `COMMIT`
+    success, 100% read-only reads (no lease files written during reads; `leases/`
+    reserved for future online GC), unified ordered quiescent GC (`--apply --quiescent`,
+    requiring `read_latest` freshness and complete `1..H` receipt verification while
+    protecting still-present retained history; online concurrent destructive GC deferred
+    out of `f2.0`), reflink support on local filesystems, and an optional append-only
+    `inbox/` for bursty multi-writer batching with safe-integer binary64 JSON payloads
+    plus durable-receipt and snapshot length/SHA-256 verification before unlink.
     Zero `flock`, zero shared-mount SQLite locks, zero `-shm`, and zero `SIGKILL` lock
     wedges; shared-mount qualification is scoped to tested coherence profiles (initially
     two-host NFSv4.1) rather than assumed across SMB, 9p, or FUSE.
@@ -82,20 +87,26 @@ measured** and validated against the shared conformance suite (`conformance/`).
   flat atomic JSON <= 512 KiB to 1 MiB and <= ~1,000 rows, `Tier 1` compact SQLite for
   `> 1,000` rows and tiny `< 2 to 4 KiB` metadata, `Tier 2` plain/CAS disk files for
   `>= 4 to 16 KiB` payloads) across separated subtrees (`blobs/cas/` and `blobs/cache/`)
-  and explicit authority models (`CacheBlobs`, `CasBlobs` with persisted `blobs_mode`,
-  transactional `fsqlite_blob_refs`, and explicit `quiescent=True` GC, and
-  `ProjectionManifest` with `racy` re-hash safety).
+  and explicit authority models (`CacheBlobs`, `CasBlobs` for
+  `durability="authoritative"` stores only with persisted `blobs_mode`, transactional
+  `fsqlite_blob_refs`, and unified ordered quiescent GC, and `ProjectionManifest` with
+  `(dev, ino, ctime_ns, size_bytes, mtime_ns)` identity checks and
+  source-filesystem-clock `racy` re-hash safety).
 - **Advisory coarse `DirLock`:** Replaces `flock` for directory-level maintenance
   (`compact`, mirror refreshes, rebuilds, GC) via atomic rename of a non-empty staging
   directory containing token-named `owner-<token>.json`, canonical cross-language host
   and PID identity, cancellable polling, instant same-host dead-PID (`ESRCH`)
   reclamation, token-scoped `unlink` + `rmdir` release (including post-rename sync
-  recovery), and explicit quiescence (`quiescent=True`) for all destructive GC in `f2.0`
-  (a bare `gc()` never assumes quiescence).
+  recovery), and explicit quiescence plus apply intent (`gc --apply --quiescent` /
+  `quiescent=True, dry_run=False`) for all destructive GC in `f2.0` (bare `gc`,
+  `--dry-run`, and `--quiescent` alone preview; `--apply` alone returns
+  `QuiescenceRequiredError`; `--dry-run --apply` returns `InvalidArgumentError`).
 - **Polyglot parity:** One normative format (`f2.0`), one language-neutral black-box
-  conformance suite (`conformance/`), structural `recognize` vs.
+  conformance suite (`conformance/`), structural `recognize` (`O(1)` in database byte
+  size; `O(H)` in permanent receipt count on `snapshot`) vs.
   deep `validate --deep [--blobs]`, complete normalized `--json` envelopes across exits
-  `0`-`4` (including mount-only `fsinspect`), and one schema-agnostic operator CLI
+  `0`-`4` (including strictly mount-only `fsinspect` with `store: null` always), and one
+  schema-agnostic operator CLI
   (`fsqlite info | validate | stats | compact | seal | gc | doctor | fsinspect`).
 
 ## Repository Layout
